@@ -1,0 +1,227 @@
+//! Which windows get a virtual desktop of their own, and when they go back to where they came from.
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+/// A window that has a desktop of its own. This is also what is written down, for the next start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Space {
+    pub window: isize,
+    /// Windows gives the number of a window that is gone to another one.
+    pub pid: u32,
+    /// The desktops it came from and that was made for it, as 32 hexadecimal digits.
+    pub home: String,
+    pub made: String,
+}
+
+/// What there is to see of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// It fills its screen.
+    Large,
+    Small,
+    /// On a desktop that is not shown, where nobody can tell.
+    Away,
+    Gone,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Do {
+    Enter(isize, u32),
+    Leave(Space),
+}
+
+/// How long a window has to stay as it is. A video may flicker on its way into full screen and out of it.
+pub const DWELL: Duration = Duration::from_millis(600);
+
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// Those of the last time are known. Before that, nobody can say what is new.
+    ready: bool,
+    kept: Vec<Space>,
+    /// Somebody is at work on these.
+    busy: Vec<isize>,
+    /// These could not be moved. Not tried again before they have been small.
+    refused: Vec<(isize, u32)>,
+    /// Since when a window waits to go one way or the other.
+    since: Vec<(isize, Instant)>,
+}
+impl Watch {
+    /// Nothing is left to be brought back.
+    pub fn done(&self) -> bool {
+        self.ready && self.kept.is_empty() && self.busy.is_empty()
+    }
+    /// What to do now, and when to look again if nothing else happens. `front` is the window in front if it is large and may have
+    /// a desktop of its own. Once this is switched off, all go home.
+    pub fn look(&mut self, now: Instant, on: bool, front: Option<(isize, u32)>, seen: impl Fn(isize, u32) -> Seen) -> (Vec<Do>, Option<Duration>) {
+        if !self.ready {
+            return (vec![], None);
+        }
+        let mut out = vec![];
+        let mut wait: Vec<(isize, Instant)> = vec![];
+        let waited = |h: isize| self.since.iter().find(|s| s.0 == h).map_or(now, |s| s.1);
+        self.refused.retain(|&(h, pid)| matches!(seen(h, pid), Seen::Large | Seen::Away));
+        for k in self.kept.iter().filter(|k| !self.busy.contains(&k.window)) {
+            let at = match seen(k.window, k.pid) {
+                _ if !on => None,
+                Seen::Gone => None,
+                Seen::Small => Some(waited(k.window)),
+                Seen::Large | Seen::Away => continue,
+            };
+            match at {
+                Some(at) if now.saturating_duration_since(at) < DWELL => wait.push((k.window, at)),
+                _ => out.push(Do::Leave(k.clone())),
+            }
+        }
+        if let Some((h, pid)) = front.filter(|f| on && !self.busy.contains(&f.0) && !self.refused.contains(f) && !self.kept.iter().any(|k| k.window == f.0)) {
+            let at = waited(h);
+            if now.saturating_duration_since(at) < DWELL {
+                wait.push((h, at));
+            } else {
+                out.push(Do::Enter(h, pid));
+            }
+        }
+        self.busy.extend(out.iter().map(|d| match d {
+            Do::Enter(h, _) => *h,
+            Do::Leave(s) => s.window,
+        }));
+        self.since = wait;
+        let next = self.since.iter().map(|s| DWELL.saturating_sub(now.saturating_duration_since(s.1))).min();
+        (out, next)
+    }
+    /// Those that already had a desktop when we came.
+    pub fn found(&mut self, kept: Vec<Space>) {
+        (self.ready, self.kept) = (true, kept);
+    }
+    pub fn entered(&mut self, s: Space) {
+        self.busy.retain(|h| *h != s.window);
+        self.kept.push(s);
+    }
+    /// `again`: only the moment was wrong.
+    pub fn stayed(&mut self, window: isize, pid: u32, again: bool) {
+        self.busy.retain(|h| *h != window);
+        if !again {
+            self.refused.push((window, pid));
+        }
+    }
+    pub fn left(&mut self, window: isize) {
+        self.busy.retain(|h| *h != window);
+        self.kept.retain(|k| k.window != window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const A: (isize, u32) = (10, 1);
+    const B: (isize, u32) = (20, 2);
+    fn space((window, pid): (isize, u32)) -> Space {
+        Space { window, pid, home: "1".into(), made: "2".into() }
+    }
+    fn ready() -> Watch {
+        let mut w = Watch::default();
+        w.found(vec![]);
+        w
+    }
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+    /// With this one inside already.
+    fn inside() -> Watch {
+        let mut w = ready();
+        w.found(vec![space(A)]);
+        w
+    }
+
+    #[test]
+    fn enters_once_it_has_stayed_large() {
+        let (mut w, t) = (ready(), Instant::now());
+        assert_eq!(w.look(t, true, Some(A), |_, _| Seen::Large), (vec![], Some(DWELL)));
+        assert_eq!(w.look(t + ms(400), true, Some(A), |_, _| Seen::Large), (vec![], Some(ms(200))));
+        assert_eq!(w.look(t + ms(600), true, Some(A), |_, _| Seen::Large), (vec![Do::Enter(10, 1)], None));
+        // Not a second time while it is on its way, nor once it is there.
+        assert_eq!(w.look(t + ms(5000), true, Some(A), |_, _| Seen::Large), (vec![], None));
+        w.entered(space(A));
+        assert_eq!(w.look(t + ms(9000), true, Some(A), |_, _| Seen::Large), (vec![], None));
+        assert!(!w.done());
+    }
+    #[test]
+    fn a_flicker_moves_nothing() {
+        let (mut w, t) = (ready(), Instant::now());
+        for n in 0..20 {
+            let front = (n % 2 == 0).then_some(A);
+            assert_eq!(w.look(t + ms(n * 500), true, front, |_, _| Seen::Large).0, []);
+        }
+        // Another window in between starts anew as well.
+        let (mut w, t) = (ready(), Instant::now());
+        w.look(t, true, Some(A), |_, _| Seen::Large);
+        w.look(t + ms(500), true, Some(B), |_, _| Seen::Large);
+        assert_eq!(w.look(t + ms(700), true, Some(A), |_, _| Seen::Large), (vec![], Some(DWELL)));
+    }
+    #[test]
+    fn goes_home_once_it_has_stayed_small_or_at_once_when_closed() {
+        let (mut w, t) = (inside(), Instant::now());
+        assert_eq!(w.look(t, true, None, |_, _| Seen::Small), (vec![], Some(DWELL)));
+        assert_eq!(w.look(t + ms(300), true, None, |_, _| Seen::Large), (vec![], None));
+        assert_eq!(w.look(t + ms(700), true, None, |_, _| Seen::Small), (vec![], Some(DWELL)));
+        assert_eq!(w.look(t + ms(1300), true, None, |_, _| Seen::Small).0, [Do::Leave(space(A))]);
+        w.left(10);
+        assert!(w.done());
+        assert_eq!(inside().look(t, true, None, |_, _| Seen::Gone).0, [Do::Leave(space(A))]);
+    }
+    #[test]
+    fn stays_while_another_desktop_is_shown() {
+        let (mut w, t) = (inside(), Instant::now());
+        for n in 0..5 {
+            assert_eq!(w.look(t + ms(n * 1000), true, None, |_, _| Seen::Away), (vec![], None));
+        }
+    }
+    #[test]
+    fn what_cannot_be_moved_is_left_alone_until_it_was_small() {
+        let (mut w, t) = (ready(), Instant::now());
+        w.look(t, true, Some(A), |_, _| Seen::Large);
+        assert_eq!(w.look(t + DWELL, true, Some(A), |_, _| Seen::Large).0.len(), 1);
+        w.stayed(10, 1, false);
+        for n in 1..5 {
+            assert_eq!(w.look(t + DWELL * 2 * n, true, Some(A), |_, _| Seen::Large), (vec![], None));
+        }
+        w.look(t + ms(9000), true, None, |_, _| Seen::Small);
+        assert_eq!(w.look(t + ms(9100), true, Some(A), |_, _| Seen::Large).1, Some(DWELL));
+        assert!(w.done(), "nothing to bring back");
+    }
+    #[test]
+    fn after_a_wrong_moment_it_waits_anew() {
+        let (mut w, t) = (ready(), Instant::now());
+        w.look(t, true, Some(A), |_, _| Seen::Large);
+        w.look(t + DWELL, true, Some(A), |_, _| Seen::Large);
+        w.stayed(10, 1, true);
+        assert_eq!(w.look(t + DWELL * 2, true, Some(A), |_, _| Seen::Large), (vec![], Some(DWELL)));
+        assert_eq!(w.look(t + DWELL * 3, true, Some(A), |_, _| Seen::Large).0, [Do::Enter(10, 1)]);
+    }
+    #[test]
+    fn switched_off_all_go_home() {
+        let (mut w, t) = (inside(), Instant::now());
+        assert_eq!(w.look(t, false, Some(B), |_, _| Seen::Large).0, [Do::Leave(space(A))]);
+        // One that was still on its way comes back as soon as it is there.
+        let mut w = ready();
+        w.look(t, true, Some(A), |_, _| Seen::Large);
+        w.look(t + DWELL, true, Some(A), |_, _| Seen::Large);
+        assert_eq!(w.look(t + ms(700), false, Some(A), |_, _| Seen::Large).0, []);
+        assert!(!w.done());
+        w.entered(space(A));
+        assert_eq!(w.look(t + ms(800), false, Some(A), |_, _| Seen::Large).0, [Do::Leave(space(A))]);
+    }
+    #[test]
+    fn nothing_before_those_of_the_last_time_are_known() {
+        let (mut w, t) = (Watch::default(), Instant::now());
+        for n in 0..3 {
+            assert_eq!(w.look(t + DWELL * n, true, Some(A), |_, _| Seen::Large), (vec![], None));
+        }
+        w.found(vec![space(A)]);
+        assert_eq!(w.look(t + DWELL * 9, true, Some(A), |_, _| Seen::Large), (vec![], None), "it already has one");
+    }
+    #[test]
+    fn a_number_that_was_given_away_is_another_window() {
+        let mut w = inside();
+        let seen = |_, pid| if pid == 1 { Seen::Gone } else { Seen::Large };
+        assert_eq!(w.look(Instant::now(), true, Some((10, 7)), seen).0, [Do::Leave(space(A))]);
+    }
+}

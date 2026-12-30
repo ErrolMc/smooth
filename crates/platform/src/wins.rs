@@ -4,11 +4,12 @@ use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, reg_u32
 use crate::Post;
 use smooth_core::config::Profile;
 use smooth_core::layout::{follow_room, land, Sides};
+use smooth_core::spaces::Seen;
 use smooth_core::tasks::Aside;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -114,6 +115,27 @@ fn set_aside(h: HWND) -> bool {
 /// A window that is there to stay, and not a menu or the like?
 pub fn stays(h: isize) -> bool {
     on_taskbar(hwnd(h), || false) == Some(None)
+}
+/// The same on any virtual desktop.
+pub(crate) fn stays_anywhere(h: isize) -> bool {
+    on_taskbar(hwnd(h), || true) == Some(None)
+}
+/// How much of its screen a window takes, for one that may have a desktop of its own. `zoomed`: maximised is enough.
+pub fn seen_as(h: isize, process: u32, zoomed: bool) -> Seen {
+    let w = hwnd(h);
+    unsafe {
+        if !exists(h) || pid(w) != process {
+            Seen::Gone
+        } else if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
+            Seen::Small
+        } else if cloaked(w) {
+            Seen::Away
+        } else if fullscreen(h).is_some() || zoomed && IsZoomed(w).as_bool() {
+            Seen::Large
+        } else {
+            Seen::Small
+        }
+    }
 }
 /// Would the taskbar show it? `None` for what is no window of an app at all, otherwise whether something speaks against it.
 /// `away`: whether a hidden one counts nevertheless.
@@ -885,6 +907,17 @@ pub fn let_banner() -> bool {
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+/// The thread that watches, and the one whose windows it follows.
+static WATCHER: AtomicU32 = AtomicU32::new(0);
+static FOLLOWING: AtomicU32 = AtomicU32::new(0);
+/// Follow this window, which is in front, if that is not so already. After a change of the desktop the last one Windows reports as
+/// being in front is a helper of its own, and nothing is reported when `FOLLOW` changes.
+pub fn keep_following(h: isize) {
+    let thread = unsafe { GetWindowThreadProcessId(hwnd(h), None) };
+    if FOLLOW.load(Relaxed) && thread != 0 && thread != FOLLOWING.load(Relaxed) {
+        let _ = unsafe { PostThreadMessageW(WATCHER.load(Relaxed), WM_APP, WPARAM(0), LPARAM(h)) };
+    }
+}
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -972,8 +1005,10 @@ pub fn watch(post: Post<Change>) {
             if let Some(old) = FOLLOWED.take() {
                 let _ = UnhookWinEvent(old);
             }
+            FOLLOWING.store(0, Relaxed);
             if FOLLOW.load(Relaxed) {
                 let thread = GetWindowThreadProcessId(h, None);
+                FOLLOWING.store(thread, Relaxed);
                 if thread != 0 {
                     let e = EVENT_OBJECT_LOCATIONCHANGE;
                     FOLLOWED.set(Some(SetWinEventHook(e, e, None, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)));
@@ -994,7 +1029,11 @@ pub fn watch(post: Post<Change>) {
         }
         follow(GetForegroundWindow());
         let mut m = MSG::default();
+        WATCHER.store(GetCurrentThreadId(), Relaxed);
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.hwnd.is_invalid() && m.message == WM_APP {
+                follow(hwnd(m.lParam.0));
+            }
             DispatchMessageW(&m);
         }
     });

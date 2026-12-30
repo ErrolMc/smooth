@@ -1071,6 +1071,22 @@ mod tests {
         }
     }
     #[test]
+    fn walking_through_the_desktops_stays_with_windows() {
+        const CTRL: u16 = VK_LCONTROL.0;
+        let (left, right) = (VK_LEFT.0, VK_RIGHT.0);
+        let game = On { win_only: true, win: false, ..ALL };
+        for on in [&ALL, &game] {
+            for with in [[CTRL, LWIN], [LWIN, CTRL]] {
+                // Several desktops in one go, without letting go of Ctrl and Win.
+                let keys = [(with[0], true), (with[1], true), (right, true), (right, false), (right, true), (right, false), (left, true), (left, false), (with[1], false), (with[0], false)];
+                let mut m = Machine::default();
+                assert!(run(&mut m, on, &keys).iter().all(|v| *v == Verdict::default()), "{with:x?}");
+                // And Win alone still does what it did.
+                assert_eq!(run(&mut m, on, &[(LWIN, true), (LWIN, false)])[1].key, Some(Key::Win));
+            }
+        }
+    }
+    #[test]
     fn no_key_is_tried_out_where_windows_takes_them() {
         let game = On { win_only: true, win: false, ..ALL };
         let off = On { win: false, ..ALL };

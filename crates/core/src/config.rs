@@ -117,6 +117,10 @@ choice!(
     Scrolling { Volume, Desktops }
 );
 choice!(
+    /// Which windows get a virtual desktop of their own: none, those in full screen, or maximised ones as well.
+    Apart { Off, Full, Maximised }
+);
+choice!(
     /// When the status island names the language of the keyboard. `Auto`: when there is something to choose from.
     Shows { Auto, Always, Never }
 );
@@ -330,6 +334,7 @@ pub struct Config {
     pub search: SearchCfg,
     pub alerts: Alerts,
     pub games: Games,
+    pub spaces: Spaces,
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
@@ -1036,6 +1041,15 @@ pub struct Games {
     pub exes: Vec<String>,
 }
 
+/// Desktops for single windows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spaces {
+    pub apart: Apart,
+    /// Programs that never get one, by the end of their path: `vlc.exe`.
+    pub except: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Feeds {
@@ -1380,6 +1394,7 @@ impl Config {
             search: section(&t, "search"),
             alerts: section(&t, "alerts"),
             games: section(&t, "games"),
+            spaces: section(&t, "spaces"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),

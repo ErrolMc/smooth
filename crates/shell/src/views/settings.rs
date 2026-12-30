@@ -343,6 +343,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "general.second_calendar",
             "general.replace_taskbar",
             "games.step_aside",
+            "spaces.apart",
             "tools.task_manager",
             "tools.file_manager",
             "tools.settings",
@@ -549,7 +550,21 @@ fn general(l: &mut List) {
     l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
     l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
     l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+    apart(l);
     stand_ins(l);
+}
+
+/// Desktops for single windows, where that can be done. Not in the language files, which stay those of upstream.
+fn apart(l: &mut List) {
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    l.section(tr("Virtual desktops"));
+    let build = smooth_platform::util::build();
+    if !smooth_platform::spaces::known(build) {
+        return l.note(&format!("Full-screen apps cannot get a desktop of their own here: nobody has tried that on build {build} of Windows yet."));
+    }
+    let sub = if st.displays.len() > 1 { "Only with a single screen" } else { "Next to the one the app came from, while it fills the screen" };
+    l.pick("Give apps their own desktop", sub, picks!(cfg.spaces.apart, spaces.apart; tr("Off") => Apart::Off, "Full screen" => Apart::Full, "Also maximised" => Apart::Maximised));
 }
 
 /// The three programs of Windows another one can take the place of.
@@ -1438,6 +1453,7 @@ mod tests {
             "general.name",
             "general.welcomed",
             "games.exes",
+            "spaces.except",
             "bar.pins",
             "bar.start_pins",
             "bar.hidden_apps",

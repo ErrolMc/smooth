@@ -1,0 +1,531 @@
+//! What Windows lets nobody else do with its virtual desktops: make, move and remove them, and put the windows of other programs
+//! on them. Explorer does it for its own Task View through interfaces that have no documentation and change with Windows. A call
+//! through one that has changed breaks the memory of this program, so nothing here is called on a build that nobody has looked at.
+use crate::util::hwnd;
+use crate::{util, wins, Post};
+use smooth_core::spaces::{Seen, Space};
+use smooth_core::store;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Sender};
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Win32::Foundation::{CO_E_OBJNOTCONNECTED, E_NOTIMPL, E_POINTER, E_UNEXPECTED, HWND, RPC_E_DISCONNECTED, TYPE_E_ELEMENTNOTFOUND};
+use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER};
+use windows::Win32::UI::Shell::Common::IObjectArray;
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+
+/// The builds on which the interfaces below were compared with others who use them, and tried out without harm.
+/// 26320 runs the shell of 26100.10270, whose own symbols name every method below in this order. MScholtes/VirtualDesktop,
+/// Slion/VirtualDesktop and Ciantic/VirtualDesktopAccessor agree. Before another one is added, `there_and_back` and
+/// `one_after_the_other` have to go well there.
+const BUILDS: [u32; 1] = [26320];
+
+/// Whether anything here may be called on this build of Windows.
+pub fn known(build: u32) -> bool {
+    BUILDS.contains(&build)
+}
+
+const SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
+const MANAGER: GUID = GUID::from_u128(0xc5e0cdca_7b6e_41b2_9fc4_d93975cc467b);
+
+// Methods that are not called are only here for their place, without what they take.
+#[interface("3f07f4be-b107-441a-af0f-39d82529072c")]
+unsafe trait IVirtualDesktop: IUnknown {
+    fn is_view_visible(&self) -> HRESULT;
+    fn id(&self, id: *mut GUID) -> HRESULT;
+}
+#[interface("53f5ca0b-158f-4124-900c-057158060b27")]
+unsafe trait IVirtualDesktopManagerInternal: IUnknown {
+    fn count(&self, n: *mut u32) -> HRESULT;
+    fn move_view(&self, view: *mut c_void, to: *mut c_void) -> HRESULT;
+    fn can_move_view(&self, view: *mut c_void, can: *mut i32) -> HRESULT;
+    fn current(&self, desk: *mut Option<IVirtualDesktop>) -> HRESULT;
+    fn all(&self, desks: *mut Option<IObjectArray>) -> HRESULT;
+    fn adjacent(&self) -> HRESULT;
+    fn switch(&self) -> HRESULT;
+    fn switch_with_front(&self) -> HRESULT;
+    fn create(&self, desk: *mut Option<IVirtualDesktop>) -> HRESULT;
+    fn move_desktop(&self, desk: *mut c_void, to: u32) -> HRESULT;
+    fn remove(&self, desk: *mut c_void, fallback: *mut c_void) -> HRESULT;
+    fn find(&self, id: *const GUID, desk: *mut Option<IVirtualDesktop>) -> HRESULT;
+    fn views_of_switch(&self) -> HRESULT;
+    fn set_name(&self) -> HRESULT;
+    fn set_wallpaper(&self) -> HRESULT;
+    fn update_wallpapers(&self) -> HRESULT;
+    fn copy_state(&self) -> HRESULT;
+    fn create_remote(&self) -> HRESULT;
+    fn switch_remote(&self) -> HRESULT;
+    fn slide_to(&self, desk: *mut c_void) -> HRESULT;
+}
+#[interface("1841c6d7-4f9d-42c0-af41-8747538f10e5")]
+unsafe trait IApplicationViewCollection: IUnknown {
+    fn views(&self) -> HRESULT;
+    fn by_z_order(&self) -> HRESULT;
+    fn by_app(&self) -> HRESULT;
+    /// The view is only handed on, so nobody has to know what it can do.
+    fn of_window(&self, window: HWND, view: *mut Option<IUnknown>) -> HRESULT;
+}
+
+/// What a call has put in its place, which may be nothing even if it says that all went well.
+fn given<T>(ask: impl FnOnce(*mut Option<T>) -> HRESULT) -> Result<T> {
+    let mut t = None;
+    ask(&mut t).ok()?;
+    t.ok_or_else(|| E_POINTER.into())
+}
+
+/// The way to Explorer, as long as that one runs.
+struct Link {
+    manager: IVirtualDesktopManagerInternal,
+    views: IApplicationViewCollection,
+}
+impl Link {
+    fn new() -> Result<Link> {
+        let link = unsafe {
+            let shell: IServiceProvider = CoCreateInstance(&SHELL, None, CLSCTX_LOCAL_SERVER)?;
+            // These fail if the ids are not those of this Windows.
+            Link { manager: shell.QueryService(&MANAGER)?, views: shell.QueryService(&IApplicationViewCollection::IID)? }
+        };
+        // Before anything is changed: does what only looks make sense?
+        let mut n = 0;
+        unsafe { link.manager.count(&mut n) }.ok()?;
+        let (all, _) = link.all()?;
+        if all.len() != n as usize {
+            return Err(E_UNEXPECTED.into());
+        }
+        Ok(link)
+    }
+    fn all(&self) -> Result<(Vec<GUID>, usize)> {
+        let id = |d: IVirtualDesktop| {
+            let mut id = GUID::zeroed();
+            unsafe { d.id(&mut id) }.ok().map(|_| id)
+        };
+        let desks = given(|d| unsafe { self.manager.all(d) })?;
+        let all = (0..unsafe { desks.GetCount()? }).map(|i| id(unsafe { desks.GetAt(i)? })).collect::<Result<Vec<_>>>()?;
+        let now = id(given(|d| unsafe { self.manager.current(d) })?)?;
+        let shown = all.iter().position(|d| *d == now).ok_or(Error::from(TYPE_E_ELEMENTNOTFOUND))?;
+        Ok((all, shown))
+    }
+    fn desk(&self, id: GUID) -> Result<IVirtualDesktop> {
+        given(|d| unsafe { self.manager.find(&id, d) })
+    }
+}
+
+/// `RPC_S_SERVER_UNAVAILABLE` and `RPC_S_CALL_FAILED`.
+const NOBODY_THERE: HRESULT = HRESULT(0x8007_06BA_u32 as i32);
+const BROKE_OFF: HRESULT = HRESULT(0x8007_06BE_u32 as i32);
+
+/// Whoever we talked to is gone, and has not done what was asked.
+fn never_arrived(e: HRESULT) -> bool {
+    [RPC_E_DISCONNECTED, CO_E_OBJNOTCONNECTED, NOBODY_THERE].contains(&e)
+}
+
+/// How long Explorer is left alone before a desktop gets another place. It locks its list for everything but that: whoever still
+/// reads the list because of the change before may find a hole in it, and Explorer is gone. Seen in 26100.10270, when a desktop
+/// was made and moved three times in a row. Nobody tells when they are done reading, so this can only make it unlikely.
+const QUIET: Duration = Duration::from_millis(500);
+
+/// How much of that is left, so long after the last change.
+fn rest(since: Option<Duration>) -> Duration {
+    since.map_or(Duration::ZERO, |s| QUIET.saturating_sub(s))
+}
+
+/// The desktops of Explorer. Every call waits for it, so this belongs on a thread of its own.
+pub struct Spaces {
+    link: Option<Link>,
+    /// When something was changed last.
+    changed: Option<Instant>,
+}
+impl Spaces {
+    /// Nothing on a build that is not known.
+    pub fn new() -> Option<Spaces> {
+        Self::on(util::build())
+    }
+    fn on(build: u32) -> Option<Spaces> {
+        known(build).then_some(Spaces { link: None, changed: None })
+    }
+    fn ask<T>(&mut self, f: impl Fn(&Link) -> Result<T>) -> Result<T> {
+        let old = self.link.is_some();
+        let mut done = self.once(&f);
+        // Explorer was started anew since the last time.
+        if old && done.as_ref().is_err_and(|e| never_arrived(e.code())) {
+            done = self.once(&f);
+        }
+        done
+    }
+    fn once<T>(&mut self, f: impl Fn(&Link) -> Result<T>) -> Result<T> {
+        let link = match self.link.take() {
+            Some(l) => l,
+            None => Link::new()?,
+        };
+        let done = f(&link);
+        // Not kept if it broke in the middle. Whether that call did something is unknown, so it is not made again.
+        if !done.as_ref().is_err_and(|e| never_arrived(e.code()) || e.code() == BROKE_OFF) {
+            self.link = Some(link);
+        }
+        done
+    }
+    fn change<T>(&mut self, f: impl Fn(&Link) -> Result<T>) -> Result<T> {
+        let done = self.ask(f);
+        self.changed = Some(Instant::now());
+        done
+    }
+    /// All desktops from left to right, and which of them is shown.
+    pub fn all(&mut self) -> Result<(Vec<GUID>, usize)> {
+        self.ask(Link::all)
+    }
+    /// Make one at the right end.
+    pub fn add(&mut self) -> Result<GUID> {
+        self.change(|l| {
+            let mut id = GUID::zeroed();
+            unsafe { given(|d| l.manager.create(d))?.id(&mut id) }.ok().map(|_| id)
+        })
+    }
+    /// Its windows go to the other one, and so does whoever is looking at it.
+    pub fn remove(&mut self, desk: GUID, fallback: GUID) -> Result<()> {
+        self.change(|l| unsafe { l.manager.remove(l.desk(desk)?.as_raw(), l.desk(fallback)?.as_raw()) }.ok())
+    }
+    /// Give a desktop its place, counted from 0. May take a moment, see `QUIET`.
+    pub fn place(&mut self, desk: GUID, at: usize) -> Result<()> {
+        let all = self.all()?.0;
+        let at = at.min(all.len().saturating_sub(1));
+        if all.get(at) == Some(&desk) {
+            return Ok(());
+        }
+        std::thread::sleep(rest(self.changed.map(|c| c.elapsed())));
+        self.change(|l| unsafe { l.manager.move_desktop(l.desk(desk)?.as_raw(), at as u32) }.ok())
+    }
+    /// Put a window on a desktop, whoever it belongs to.
+    pub fn take(&mut self, window: isize, to: GUID) -> Result<()> {
+        self.change(|l| unsafe {
+            let view = given(|v| l.views.of_window(hwnd(window), v))?;
+            let mut can = 0;
+            l.manager.can_move_view(view.as_raw(), &mut can).ok()?;
+            if can == 0 {
+                return Err(E_NOTIMPL.into());
+            }
+            l.manager.move_view(view.as_raw(), l.desk(to)?.as_raw()).ok()
+        })
+    }
+    /// Go to a desktop, the way Windows does it.
+    pub fn show(&mut self, desk: GUID) -> Result<()> {
+        self.change(|l| unsafe { l.manager.slide_to(l.desk(desk)?.as_raw()) }.ok())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Cmd {
+    /// Give this window a desktop of its own. `zoomed`: also if it is only maximised.
+    Enter {
+        window: isize,
+        pid: u32,
+        zoomed: bool,
+    },
+    Leave(Space),
+}
+#[derive(Clone, Debug)]
+pub enum Said {
+    /// Those of the last time that still have one.
+    Found(Vec<Space>),
+    Entered(Space),
+    /// It has none. `true`: only because the moment was wrong.
+    Stayed(isize, u32, bool),
+    /// `true`: it is back on the desktop that is shown now.
+    Left(isize, bool),
+}
+
+/// How long the picture slides from one desktop to the next. The one that was left is not taken away under it.
+const SLIDE: Duration = Duration::from_millis(600);
+
+/// Does what it is told, one after the other, as long as somebody can tell it something. `file` is where it writes down what has
+/// to be put right if this program ends in between. Nothing on a build that is not known.
+pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
+    if !known(util::build()) {
+        return None;
+    }
+    let (tx, rx) = channel();
+    util::thread("spaces", move || {
+        let Some(spaces) = Spaces::new() else { return };
+        let mut k = Keeper { spaces, kept: store::load(&file), file };
+        k.tidy();
+        post(Said::Found(k.kept.clone()));
+        for cmd in rx {
+            post(match cmd {
+                Cmd::Enter { window, pid, zoomed } => k.enter(window, pid, zoomed).map_or_else(|again| Said::Stayed(window, pid, again), Said::Entered),
+                Cmd::Leave(s) => Said::Left(s.window, k.leave(&s)),
+            });
+        }
+    });
+    Some(tx)
+}
+
+fn hex(id: GUID) -> String {
+    format!("{:032x}", id.to_u128())
+}
+/// What cannot be read is on no list of desktops.
+fn guid(s: &str) -> GUID {
+    GUID::from_u128(u128::from_str_radix(s, 16).unwrap_or(0))
+}
+
+struct Keeper {
+    spaces: Spaces,
+    kept: Vec<Space>,
+    file: PathBuf,
+}
+impl Keeper {
+    /// Without a file there is nothing to put right.
+    fn save(&self) {
+        if self.kept.is_empty() {
+            let _ = std::fs::remove_file(&self.file);
+        } else {
+            let _ = store::save(&self.file, &self.kept);
+        }
+    }
+    fn forget(&mut self, s: &Space) {
+        self.kept.retain(|k| k != s);
+        self.save();
+    }
+    /// The desktop a window is on. This much has a documentation.
+    fn desk_of(window: isize) -> Option<GUID> {
+        unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER).and_then(|m| m.GetWindowDesktopId(hwnd(window))) }.ok()
+    }
+    /// Is there a window on it that somebody would miss?
+    fn in_use(desk: GUID) -> bool {
+        wins::all().into_iter().map(|h| h.0 as isize).any(|h| wins::stays_anywhere(h) && Self::desk_of(h) == Some(desk))
+    }
+    fn alive(s: &Space) -> bool {
+        wins::exists(s.window) && wins::pid(hwnd(s.window)) == s.pid
+    }
+
+    /// If not, whether it is worth another try.
+    fn enter(&mut self, window: isize, pid: u32, zoomed: bool) -> std::result::Result<Space, bool> {
+        // This may have waited for Explorer for a while.
+        let still = || wins::foreground() == window && wins::seen_as(window, pid, zoomed) == Seen::Large;
+        if !still() {
+            return Err(true);
+        }
+        if wins::elevated(pid) {
+            return Err(false);
+        }
+        // Explorer may not be there right now.
+        let (all, shown) = self.spaces.all().map_err(|_| true)?;
+        let home = *all.get(shown).ok_or(true)?;
+        // One that is on all of them stays there.
+        if Self::desk_of(window) != Some(home) {
+            return Err(false);
+        }
+        let made = self.spaces.add().map_err(|_| false)?;
+        let space = Space { window, pid, home: hex(home), made: hex(made) };
+        self.kept.push(space.clone());
+        self.save();
+        let placed = self.spaces.place(made, shown + 1).is_ok();
+        let again = placed && !still();
+        if placed && !again && self.spaces.take(window, made).is_ok() && self.spaces.show(made).is_ok() {
+            return Ok(space);
+        }
+        self.leave(&space);
+        Err(again)
+    }
+    /// Take a window back to where it came from, and its desktop away. Whether the window can be seen now.
+    fn leave(&mut self, s: &Space) -> bool {
+        // While Explorer is away nothing can be done, and the next start has to know of it.
+        let Ok((all, shown)) = self.spaces.all() else { return false };
+        let back = self.back(s, &all, shown).unwrap_or(false);
+        self.forget(s);
+        back
+    }
+    fn back(&mut self, s: &Space, all: &[GUID], shown: usize) -> Option<bool> {
+        let (home, made) = (guid(&s.home), guid(&s.made));
+        // Somebody has closed it already, and Windows has taken care of the window.
+        let at = all.iter().position(|d| *d == made)?;
+        let beside = at.checked_sub(1).or(Some(at + 1)).and_then(|n| all.get(n));
+        let to = all.iter().find(|d| **d == home).or(beside).copied()?;
+        // It may have been put somewhere else by hand, and then it stays there.
+        let ours = Self::alive(s) && Self::desk_of(s.window) == Some(made);
+        if ours {
+            self.spaces.take(s.window, to).ok()?;
+        }
+        let used = Self::in_use(made);
+        let looking = shown == at && (ours || !used);
+        if looking && self.spaces.show(to).is_ok() {
+            std::thread::sleep(SLIDE);
+        }
+        // Whatever else was put there may stay there.
+        if !used && !Self::in_use(made) {
+            let _ = self.spaces.remove(made, to);
+        }
+        Some(ours && looking)
+    }
+    /// This program was not there for a while.
+    fn tidy(&mut self) {
+        let Ok((all, _)) = self.spaces.all() else { return };
+        for s in self.kept.clone() {
+            let there = all.contains(&guid(&s.made));
+            if !there {
+                self.forget(&s);
+            } else if !Self::alive(&s) || Self::desk_of(s.window) != Some(guid(&s.made)) {
+                self.leave(&s);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible};
+
+    #[test]
+    fn nothing_on_a_windows_nobody_has_looked_at() {
+        for build in [0, 19045, 22631, 26100, 26200, 26319, 26321, u32::MAX] {
+            assert!(Spaces::on(build).is_none(), "{build}");
+        }
+        assert!(Spaces::on(26320).is_some_and(|s| s.link.is_none()), "nothing is called before somebody asks");
+    }
+    #[test]
+    fn only_what_never_arrived_is_asked_again() {
+        assert!([RPC_E_DISCONNECTED, CO_E_OBJNOTCONNECTED, NOBODY_THERE].into_iter().all(never_arrived));
+        assert!(![BROKE_OFF, E_POINTER, HRESULT(0)].into_iter().any(never_arrived));
+    }
+
+    #[test]
+    fn a_desktop_can_be_written_down() {
+        let id = GUID::from_u128(0x05188328_7993_4343_8722_ec43daa9d372);
+        assert_eq!((hex(id).as_str(), guid(&hex(id))), ("05188328799343438722ec43daa9d372", id));
+        assert_eq!([guid(""), guid("no"), guid(&"f".repeat(40))], [GUID::zeroed(); 3]);
+    }
+    #[test]
+    fn explorer_gets_its_rest() {
+        assert_eq!(rest(None), Duration::ZERO, "nothing was changed yet");
+        assert_eq!(rest(Some(Duration::ZERO)), QUIET);
+        assert_eq!(rest(Some(QUIET / 5)), QUIET / 5 * 4);
+        assert_eq!(rest(Some(QUIET * 3)), Duration::ZERO);
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Leaves everything as it was, also after a failure.
+    struct Tidy(std::process::Child, Option<(GUID, GUID)>);
+    impl Drop for Tidy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            if let Some((made, home)) = self.1 {
+                let _ = anyway().remove(made, home);
+            }
+        }
+    }
+    /// Past the list on purpose: this is how a build gets onto it.
+    fn anyway() -> Spaces {
+        Spaces { link: None, changed: None }
+    }
+    fn start() -> Spaces {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        anyway()
+    }
+
+    #[test]
+    #[ignore = "asks the real Explorer, but changes nothing"]
+    fn looks_at_the_real_desktops() {
+        let mut s = start();
+        let (all, shown) = s.all().unwrap();
+        println!("{all:?}, {shown} is shown");
+        assert!(shown < all.len());
+        assert!(s.take(0, all[shown]).is_err(), "no such window");
+        assert!(s.show(GUID::from_u128(1)).is_err(), "no such desktop");
+        assert_eq!(s.all().unwrap(), (all, shown));
+    }
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn there_and_back() {
+        let mut s = start();
+        let documented: IVirtualDesktopManager = unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let mut tidy = Tidy(std::process::Command::new("charmap.exe").spawn().unwrap(), None);
+        let pid = tidy.0.id();
+        let find = || {
+            let mut last = None;
+            while let Ok(h) = unsafe { FindWindowExW(None, last, w!("#32770"), None) } {
+                let mut p = 0;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
+                if p == pid && unsafe { IsWindowVisible(h) }.as_bool() {
+                    return Some(h);
+                }
+                last = Some(h);
+            }
+            None
+        };
+        until("the window opens", || find().is_some());
+        let h = find().unwrap();
+        let on = || unsafe { documented.GetWindowDesktopId(h) }.unwrap_or_default();
+        until("it is on this desktop", || on() == home);
+
+        let made = s.add().unwrap();
+        tidy.1 = Some((made, home));
+        assert_eq!(s.all().unwrap(), ([&before[..], &[made]].concat(), from), "at the end, and nobody has moved");
+        s.place(made, from + 1).unwrap();
+        assert_eq!(s.all().unwrap().0[from + 1], made);
+        s.take(h.0 as isize, made).unwrap();
+        until("the documented interface sees it there too", || on() == made);
+        s.show(made).unwrap();
+        assert_eq!(s.all().unwrap().1, from + 1);
+        std::thread::sleep(Duration::from_millis(1200));
+        s.take(h.0 as isize, home).unwrap();
+        until("it came back", || on() == home);
+        s.show(home).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        s.remove(made, home).unwrap();
+        tidy.1 = None;
+        assert_eq!(s.all().unwrap(), (before, from), "all as before");
+    }
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn one_after_the_other() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let made = s.add().unwrap();
+        let last = before.len();
+        let went = [0, last, 0, last].map(|at| s.place(made, at).and_then(|_| Ok(s.all()?.0.iter().position(|d| *d == made))).map(|is| is == Some(at)));
+        s.remove(made, before[from]).unwrap();
+        assert!(went.iter().all(|w| w.as_ref().is_ok_and(|w| *w)), "{went:?}");
+        assert_eq!(s.all().unwrap(), (before, from), "all as before");
+    }
+    #[test]
+    #[ignore = "ends Explorer, with all windows of folders"]
+    /// Windows does not always start it again. Do that by hand then, and not from here: whatever it starts later would inherit what
+    /// this shell has in its environment.
+    fn finds_explorer_again() {
+        let shell = || {
+            let mut p = 0;
+            unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut p)) };
+            p
+        };
+        let mut s = start();
+        let (before, was) = (s.all().unwrap().0, shell());
+        assert!(was != 0);
+        assert!(std::process::Command::new("taskkill").args(["/f", "/pid", &was.to_string()]).status().unwrap().success());
+        // Asked all the time while there is nobody, as the bar would.
+        let (t, mut errors) = (Instant::now(), Vec::new());
+        let after = loop {
+            match s.all() {
+                Ok(a) => break a,
+                Err(e) if t.elapsed() < Duration::from_secs(30) => {
+                    if errors.last() != Some(&e.code()) {
+                        errors.push(e.code());
+                    }
+                }
+                Err(e) => panic!("still nobody there: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        println!("back after {:?}, meanwhile {errors:x?}", t.elapsed());
+        assert!(shell() != was && !errors.is_empty(), "it was gone");
+        assert_eq!(after.0, before);
+    }
+}

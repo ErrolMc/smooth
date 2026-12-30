@@ -15,13 +15,15 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, Apart, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme,
+    Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
 use smooth_core::jumps::{has_recent, Group};
 use smooth_core::lyrics::{self, Song};
 use smooth_core::release::{Memory, News, Version};
+use smooth_core::spaces::{Do, Seen};
 use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
 use smooth_core::tray_menu::{self, Foreground, MenuFocus};
@@ -69,6 +71,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Has a window been in full screen long enough for a desktop of its own, or out of it?
+    Apart,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -168,6 +172,7 @@ const TODOS: &str = "todos.json";
 const OWN: &str = "events.json";
 const STASH: &str = "stash.json";
 const SCREEN: &str = "screen.json";
+const SPACES: &str = "spaces.json";
 const HABITS: &str = "habits.json";
 
 /// Where the agents of a program come from.
@@ -233,6 +238,8 @@ pub struct Services {
     pub badges: Option<Sender<notify::Cmd>>,
     pub keyboard: Option<Sender<keyboard::Ask>>,
     pub desks: Option<os::desks::Watch>,
+    /// While windows get desktops of their own, or some are still to be brought back.
+    pub spaces: Option<Sender<os::spaces::Cmd>>,
     pub light: Sender<power::Cmd>,
     pub power: Sender<power::Pick>,
     pub stats: Sender<Option<stats::Ask>>,
@@ -342,6 +349,10 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    /// The windows with a desktop of their own.
+    apart: smooth_core::spaces::Watch,
+    /// Some were left behind by the last run. They are put right even if nobody wants new ones.
+    left_apart: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
     xbox: bool,
     /// The taskbar of Explorer that knows of us.
@@ -463,6 +474,7 @@ impl App {
             badges: st.cfg.bar.badges.then(|| badges::start(link.post(Msg::Numbers))),
             keyboard: None,
             desks: None,
+            spaces: None,
             light: power::brightness(link.post(Msg::Screens)),
             power: power::schemes(link.post(Msg::Schemes)),
             stats: jobs::stats(&link),
@@ -528,6 +540,8 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            apart: Default::default(),
+            left_apart: file(SPACES).exists(),
             xbox: false,
             explorer: taskbar::main_bar(),
             rooms: taskbar::Rooms::now(),
@@ -1012,6 +1026,7 @@ impl App {
                 }
                 self.after(Tick::Look, self.pause());
             }
+            Tick::Apart => self.set_apart(),
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Peek => self.peek_now(),
@@ -1671,6 +1686,7 @@ impl App {
                 self.st.desks = d;
                 self.dirty |= topic::APPS;
             }
+            Msg::Spaces(s) => self.moved_apart(s),
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Numbers(n) => {
@@ -2293,7 +2309,7 @@ impl App {
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top or the right has to know it
         // too, to leave the window in front its buttons.
         let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && matches!(c.bar.edge, Edge::Top | Edge::Right);
-        wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
+        wins::FOLLOW.store(c.spaces.apart != Apart::Off || c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
         let on = c.bar.reserve_space && c.general.replace_taskbar && !self.run.trial && !self.xbox;
         for s in &mut self.screens {
             s.reserve(&self.st, on && self.st.hide_on(s.m.id) == Hide::Never);
@@ -2496,8 +2512,7 @@ impl App {
             }
         }
         let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            let known = self.known_game(front);
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
             self.xbox || known && large() || wins::game_running()
         };
@@ -2538,6 +2553,73 @@ impl App {
             self.close(false);
         }
         self.aside();
+        self.set_apart();
+    }
+    fn known_game(&self, h: isize) -> bool {
+        let exe = self.exe_of(h);
+        exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe)
+    }
+    /// In small letters.
+    fn exe_of(&self, h: isize) -> String {
+        self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.to_lowercase()).unwrap_or_default()
+    }
+    /// Give the window in front a desktop of its own, or bring some back. Others do that; here it is only decided.
+    fn set_apart(&mut self) {
+        let want = &self.st.cfg.spaces;
+        // Windows slides all screens at once. With several of them, a video on one would take away what is on the others.
+        let on = want.apart != Apart::Off && !self.run.hands_off && self.st.displays.len() <= 1;
+        if self.to.spaces.is_none() {
+            if !on && !std::mem::take(&mut self.left_apart) {
+                return;
+            }
+            self.apart = Default::default();
+            self.to.spaces = os::spaces::start(file(SPACES), self.link.post(Msg::Spaces));
+        }
+        let Some(to) = self.to.spaces.clone() else { return };
+        let zoomed = want.apart == Apart::Maximised;
+        let h = wins::foreground();
+        wins::keep_following(h);
+        let pid = wins::pid(util::hwnd(h));
+        let large = on && !self.game && pid != std::process::id() && wins::stays(h) && wins::seen_as(h, pid, zoomed) == Seen::Large;
+        let fits = large && {
+            let exe = self.exe_of(h);
+            !want.except.iter().any(|e| !e.is_empty() && exe.ends_with(&e.to_lowercase())) && !self.known_game(h) && !wins::game_running()
+        };
+        let (todo, next) = self.apart.look(Instant::now(), on, fits.then_some((h, pid)), |h, pid| wins::seen_as(h, pid, zoomed));
+        for d in todo {
+            let _ = to.send(match d {
+                Do::Enter(window, pid) => os::spaces::Cmd::Enter { window, pid, zoomed },
+                Do::Leave(s) => os::spaces::Cmd::Leave(s),
+            });
+        }
+        match next {
+            Some(d) => self.later(Tick::Apart, d.as_millis() as u64 + 1),
+            None => self.cancel(Tick::Apart),
+        }
+        if !on && self.apart.done() {
+            self.to.spaces = None;
+        }
+    }
+    fn moved_apart(&mut self, s: os::spaces::Said) {
+        use os::spaces::Said;
+        // The window that was moved is still the one in use.
+        let mut front = None;
+        match s {
+            Said::Found(kept) => self.apart.found(kept),
+            Said::Entered(s) => {
+                front = Some(s.window);
+                self.apart.entered(s);
+            }
+            Said::Stayed(h, pid, again) => self.apart.stayed(h, pid, again),
+            Said::Left(h, seen) => {
+                front = seen.then_some(h);
+                self.apart.left(h);
+            }
+        }
+        if let Some(h) = front.filter(|h| wins::foreground() != *h && wins::exists(*h) && !wins::minimized(*h)) {
+            wins::activate(h);
+        }
+        self.set_apart();
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
@@ -3526,6 +3608,10 @@ impl App {
             self.look_around();
         } else if was.pill.changes != now.pill.changes {
             self.take_keys();
+        }
+        if was.spaces != now.spaces {
+            self.reserve();
+            self.set_apart();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
