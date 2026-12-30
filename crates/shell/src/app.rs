@@ -2600,7 +2600,10 @@ impl App {
         let (todo, next) = self.apart.look(Instant::now(), on, fits.then_some((h, pid)), |h, pid| wins::seen_as(h, pid, zoomed));
         for d in todo {
             let _ = to.send(match d {
-                Do::Enter(window, pid) => os::spaces::Cmd::Enter { window, pid, zoomed },
+                Do::Enter(window, pid) => {
+                    let name = self.st.owner.get(&window).map(|id| self.st.app_name(id)).unwrap_or_default();
+                    os::spaces::Cmd::Enter { window, pid, zoomed, name }
+                }
                 Do::Leave(s) => os::spaces::Cmd::Leave(s),
             });
         }

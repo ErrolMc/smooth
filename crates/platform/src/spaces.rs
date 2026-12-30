@@ -51,7 +51,8 @@ unsafe trait IVirtualDesktopManagerInternal: IUnknown {
     fn remove(&self, desk: *mut c_void, fallback: *mut c_void) -> HRESULT;
     fn find(&self, id: *const GUID, desk: *mut Option<IVirtualDesktop>) -> HRESULT;
     fn views_of_switch(&self) -> HRESULT;
-    fn set_name(&self) -> HRESULT;
+    /// Takes an `HSTRING`, which stays with the caller.
+    fn set_name(&self, desk: *mut c_void, name: *mut c_void) -> HRESULT;
     fn set_wallpaper(&self) -> HRESULT;
     fn update_wallpapers(&self) -> HRESULT;
     fn copy_state(&self) -> HRESULT;
@@ -206,6 +207,11 @@ impl Spaces {
         self.known = all;
         Ok(())
     }
+    /// What Windows shows instead of its number. Nothing gives it the number back.
+    pub fn call(&mut self, desk: GUID, name: &str) -> Result<()> {
+        let name = HSTRING::from(name);
+        self.change(|l| unsafe { l.manager.set_name(l.desk(desk)?.as_raw(), std::mem::transmute_copy(&name)) }.ok())
+    }
     /// Wait until a desktop may get another place.
     fn settle(&self) {
         std::thread::sleep(rest(self.changed.map(|c| c.elapsed())));
@@ -241,6 +247,8 @@ pub enum Cmd {
         window: isize,
         pid: u32,
         zoomed: bool,
+        /// What to call it.
+        name: String,
     },
     Leave(Space),
     /// Put the desktop that is shown so many places further to the right, or to the left if it is less than 0.
@@ -295,7 +303,7 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
                     Said::Placed(k.spaces.shift(&steps).is_ok())
                 }
                 Cmd::Place(id, at) => Said::Placed(k.spaces.place(guid(&id), at).is_ok()),
-                Cmd::Enter { window, pid, zoomed } => k.enter(window, pid, zoomed).map_or_else(|again| Said::Stayed(window, pid, again), Said::Entered),
+                Cmd::Enter { window, pid, zoomed, name } => k.enter(window, pid, zoomed, &name).map_or_else(|again| Said::Stayed(window, pid, again), Said::Entered),
                 Cmd::Leave(s) => Said::Left(s.window, k.leave(&s)),
             });
         }
@@ -341,8 +349,19 @@ impl Keeper {
         wins::exists(s.window) && wins::pid(hwnd(s.window)) == s.pid
     }
 
+    fn called(desk: GUID) -> String {
+        crate::desks::called(&format!("{{{desk:?}}}"))
+    }
+    /// Call the desktop of a window like its app. It works as well without.
+    fn name(&mut self, s: &mut Space, name: &str) {
+        let made = guid(&s.made);
+        if !name.is_empty() && Self::called(made).is_empty() && self.spaces.call(made, name).is_ok() {
+            s.name = name.into();
+        }
+    }
+
     /// If not, whether it is worth another try.
-    fn enter(&mut self, window: isize, pid: u32, zoomed: bool) -> std::result::Result<Space, bool> {
+    fn enter(&mut self, window: isize, pid: u32, zoomed: bool, name: &str) -> std::result::Result<Space, bool> {
         // This may have waited for Explorer for a while.
         let still = || wins::foreground() == window && wins::seen_as(window, pid, zoomed) == Seen::Large;
         if !still() {
@@ -359,7 +378,8 @@ impl Keeper {
             return Err(false);
         }
         let made = self.spaces.add().map_err(|_| false)?;
-        let space = Space { window, pid, home: hex(home), made: hex(made) };
+        let mut space = Space { window, pid, home: hex(home), made: hex(made), name: String::new() };
+        self.name(&mut space, name);
         self.kept.push(space.clone());
         self.save();
         let placed = self.spaces.place(made, shown + 1).is_ok();
@@ -375,6 +395,11 @@ impl Keeper {
         // While Explorer is away nothing can be done, and the next start has to know of it.
         let Ok((all, shown)) = self.spaces.all() else { return false };
         let back = self.back(s, &all, shown).unwrap_or(false);
+        // If it is still there, something else is on it now. Somebody may have called it something else, and that stays.
+        let made = guid(&s.made);
+        if !s.name.is_empty() && Self::called(made) == s.name {
+            let _ = self.spaces.call(made, "");
+        }
         self.forget(s);
         back
     }
@@ -382,10 +407,15 @@ impl Keeper {
         let (home, made) = (guid(&s.home), guid(&s.made));
         // Somebody has closed it already, and Windows has taken care of the window.
         let at = all.iter().position(|d| *d == made)?;
-        let beside = at.checked_sub(1).or(Some(at + 1)).and_then(|n| all.get(n));
-        let to = all.iter().find(|d| **d == home).or(beside).copied()?;
         // It may have been put somewhere else by hand, and then it stays there.
         let ours = Self::alive(s) && Self::desk_of(s.window) == Some(made);
+        let own: Vec<_> = self.kept.iter().map(|k| guid(&k.made)).collect();
+        let to = match smooth_core::spaces::way_back(all, at, &home, &own) {
+            Some(n) => *all.get(n)?,
+            // Every other one belongs to another window: then this one is an ordinary desktop from now on.
+            None if ours => return Some(shown == at),
+            None => *all.get(at.checked_sub(1).unwrap_or(at + 1))?,
+        };
         if ours {
             self.spaces.take(s.window, to).ok()?;
         }
@@ -411,6 +441,17 @@ impl Keeper {
                 self.leave(&s);
             }
         }
+        // Those from before there were names. The bar does not know these windows yet, but their programs say what they are.
+        let mut kept = std::mem::take(&mut self.kept);
+        for s in kept.iter_mut().filter(|s| s.name.is_empty()) {
+            // This one only has the windows of others.
+            let exe = util::process_path(s.pid).filter(|e| !e.to_lowercase().ends_with(r"\applicationframehost.exe"));
+            if let Some(exe) = exe {
+                self.name(s, wins::describe(&exe).trim());
+            }
+        }
+        self.kept = kept;
+        self.save();
     }
 }
 
@@ -456,14 +497,36 @@ mod tests {
         }
     }
     /// Leaves everything as it was, also after a failure.
-    struct Tidy(std::process::Child, Option<(GUID, GUID)>);
+    struct Tidy(std::process::Child, Vec<GUID>, GUID);
     impl Drop for Tidy {
         fn drop(&mut self) {
             let _ = self.0.kill();
-            if let Some((made, home)) = self.1 {
-                let _ = anyway().remove(made, home);
+            for made in &self.1 {
+                let _ = anyway().remove(*made, self.2);
+                std::thread::sleep(QUIET);
             }
         }
+    }
+    /// A small window of a program of its own, on the desktop that is shown.
+    fn window(home: GUID) -> (Tidy, isize) {
+        let tidy = Tidy(std::process::Command::new("charmap.exe").spawn().unwrap(), vec![], home);
+        let pid = tidy.0.id();
+        let find = || {
+            let mut last = None;
+            while let Ok(h) = unsafe { FindWindowExW(None, last, w!("#32770"), None) } {
+                let mut p = 0;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
+                if p == pid && unsafe { IsWindowVisible(h) }.as_bool() {
+                    return Some(h.0 as isize);
+                }
+                last = Some(h);
+            }
+            None
+        };
+        until("the window opens", || find().is_some());
+        let h = find().unwrap();
+        until("it is on this desktop", || Keeper::desk_of(h) == Some(home));
+        (tidy, h)
     }
     /// Past the list on purpose: this is how a build gets onto it.
     fn anyway() -> Spaces {
@@ -489,45 +552,106 @@ mod tests {
     #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
     fn there_and_back() {
         let mut s = start();
-        let documented: IVirtualDesktopManager = unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }.unwrap();
         let (before, from) = s.all().unwrap();
         let home = before[from];
-        let mut tidy = Tidy(std::process::Command::new("charmap.exe").spawn().unwrap(), None);
-        let pid = tidy.0.id();
-        let find = || {
-            let mut last = None;
-            while let Ok(h) = unsafe { FindWindowExW(None, last, w!("#32770"), None) } {
-                let mut p = 0;
-                unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
-                if p == pid && unsafe { IsWindowVisible(h) }.as_bool() {
-                    return Some(h);
-                }
-                last = Some(h);
-            }
-            None
-        };
-        until("the window opens", || find().is_some());
-        let h = find().unwrap();
-        let on = || unsafe { documented.GetWindowDesktopId(h) }.unwrap_or_default();
-        until("it is on this desktop", || on() == home);
+        let (mut tidy, h) = window(home);
+        let on = || Keeper::desk_of(h).unwrap_or_default();
 
         let made = s.add().unwrap();
-        tidy.1 = Some((made, home));
+        tidy.1.push(made);
         assert_eq!(s.all().unwrap(), ([&before[..], &[made]].concat(), from), "at the end, and nobody has moved");
         s.place(made, from + 1).unwrap();
         assert_eq!(s.all().unwrap().0[from + 1], made);
-        s.take(h.0 as isize, made).unwrap();
+        s.take(h, made).unwrap();
         until("the documented interface sees it there too", || on() == made);
         s.show(made).unwrap();
         assert_eq!(s.all().unwrap().1, from + 1);
         std::thread::sleep(Duration::from_millis(1200));
-        s.take(h.0 as isize, home).unwrap();
+        s.take(h, home).unwrap();
         until("it came back", || on() == home);
         s.show(home).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         s.remove(made, home).unwrap();
-        tidy.1 = None;
+        tidy.1.clear();
         assert_eq!(s.all().unwrap(), (before, from), "all as before");
+    }
+    #[test]
+    #[ignore = "makes a desktop and takes it away again"]
+    fn a_desktop_is_called_like_its_app() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let made = s.add().unwrap();
+        tidy.1.push(made);
+        // The window it was made for is gone.
+        let one = Space { window: 0, pid: tidy.0.id(), home: hex(home), made: hex(made), name: String::new() };
+        let mut k = Keeper { spaces: anyway(), kept: vec![], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        let mut call = |name: &str| {
+            let mut s = one.clone();
+            k.name(&mut s, name);
+            (s, Keeper::called(made))
+        };
+        assert_eq!(call(""), (one.clone(), String::new()));
+        let (named, is) = call("Zażółć & Co");
+        assert_eq!((named.name.as_str(), is.as_str()), ("Zażółć & Co", "Zażółć & Co"));
+        assert_eq!(call("Other"), (one.clone(), named.name.clone()), "it has one, whoever gave it that");
+        // Something else is on it, so it stays, and is not called like the first one any more.
+        s.take(h, made).unwrap();
+        until("it is there", || Keeper::desk_of(h) == Some(made));
+        k.leave(&named);
+        assert_eq!((s.all().unwrap().0.contains(&made), Keeper::called(made)), (true, String::new()));
+        // But what somebody has called it stays.
+        s.call(made, "Mine").unwrap();
+        k.leave(&named);
+        assert_eq!(Keeper::called(made), "Mine");
+        // One from before there were names gets it from its program.
+        s.call(made, "").unwrap();
+        s.take(h, home).unwrap();
+        until("it is back", || Keeper::desk_of(h) == Some(home));
+        let old = Space { window: h, ..one.clone() };
+        s.take(h, made).unwrap();
+        until("it is there again", || Keeper::desk_of(h) == Some(made));
+        k.kept = vec![old];
+        k.tidy();
+        println!("called {:?}", k.kept[0].name);
+        assert!(!k.kept[0].name.is_empty() && k.kept[0].name == Keeper::called(made));
+        let last = k.kept[0].clone();
+        k.leave(&last);
+        tidy.1.clear();
+        assert_eq!((s.all().unwrap(), Keeper::desk_of(h)), ((before, from), Some(home)), "all as before");
+        assert!(!k.file.exists());
+    }
+    /// The desktop it came from is gone, and the one beside it was made for another window.
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn goes_back_past_the_desktop_of_another() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let (pid, gone) = (tidy.0.id(), hex(GUID::from_u128(1)));
+        let [theirs, ours] = [1, 2].map(|n| {
+            let made = s.add().unwrap();
+            tidy.1.push(made);
+            s.place(made, from + n).unwrap();
+            made
+        });
+        s.take(h, ours).unwrap();
+        s.show(ours).unwrap();
+        std::thread::sleep(SLIDE * 2);
+        let space = |window, made| Space { window, pid, home: gone.clone(), made: hex(made), name: String::new() };
+        let (a, b) = (space(0, theirs), space(h, ours));
+        // Not the file of the real one.
+        let mut k = Keeper { spaces: anyway(), kept: vec![a.clone(), b.clone()], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        assert!(k.leave(&b), "it can be seen");
+        assert_eq!((Keeper::desk_of(h), &k.kept), (Some(home), &vec![a.clone()]));
+        assert_eq!(s.all().unwrap(), ([&before[..=from], &[theirs], &before[from + 1..]].concat(), from));
+        // And the other one, whose window is gone.
+        k.leave(&a);
+        tidy.1.clear();
+        assert_eq!(s.all().unwrap(), (before, from), "all as before");
+        assert!(k.kept.is_empty() && !k.file.exists());
     }
     #[test]
     #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]

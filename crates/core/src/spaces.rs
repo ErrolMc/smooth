@@ -11,6 +11,9 @@ pub struct Space {
     /// The desktops it came from and that was made for it, as 32 hexadecimal digits.
     pub home: String,
     pub made: String,
+    /// What we have called that desktop, or nothing.
+    #[serde(default)]
+    pub name: String,
 }
 
 /// What there is to see of a window.
@@ -113,13 +116,20 @@ pub fn shifted(from: usize, count: usize, steps: &[isize]) -> usize {
     steps.iter().fold(from, |at, by| at.saturating_add_signed(*by).min(count.saturating_sub(1)))
 }
 
+/// Where a window goes that leaves its own desktop, the one at `at`: to where it came from, or else to the nearest one that was
+/// not made for another window, first to the left, where it once came from. Nothing if there is none.
+pub fn way_back<T: PartialEq>(all: &[T], at: usize, home: &T, own: &[T]) -> Option<usize> {
+    let ordinary = |n: &usize| *n != at && all.get(*n).is_some_and(|d| !own.contains(d));
+    all.iter().position(|d| d == home).or_else(|| (0..at).rev().find(ordinary)).or_else(|| (at..all.len()).find(ordinary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const A: (isize, u32) = (10, 1);
     const B: (isize, u32) = (20, 2);
     fn space((window, pid): (isize, u32)) -> Space {
-        Space { window, pid, home: "1".into(), made: "2".into() }
+        Space { window, pid, home: "1".into(), made: "2".into(), name: "App".into() }
     }
     fn ready() -> Watch {
         let mut w = Watch::default();
@@ -144,6 +154,26 @@ mod tests {
         assert_eq!(shifted(2, 4, &[1, 1, 1, 1, -1]), 2);
         assert_eq!(shifted(1, 4, &[-1, -1, -1, 1]), 1);
         assert_eq!([shifted(0, 1, &[1]), shifted(0, 0, &[1, -1])], [0, 0]);
+    }
+    #[test]
+    fn those_from_before_there_were_names_are_still_read() {
+        let old: Vec<Space> = serde_json::from_str(r#"[{"window":10,"pid":1,"home":"1","made":"2"}]"#).unwrap();
+        assert_eq!(old, [Space { name: String::new(), ..space(A) }]);
+        assert_eq!(serde_json::from_str::<Space>(&serde_json::to_string(&space(A)).unwrap()).unwrap(), space(A));
+    }
+    #[test]
+    fn goes_back_to_an_ordinary_desktop() {
+        // The numbers are desktops, and those from 10 on were made for a window each.
+        let back = |all: &[u8], at: usize, home: u8| way_back(all, at, &home, &[10, 11, 12]).map(|n| all[n]);
+        assert_eq!(back(&[1, 2, 10, 3], 2, 2), Some(2));
+        assert_eq!(back(&[2, 1, 10, 3], 2, 2), Some(2), "wherever it is now");
+        assert_eq!(back(&[1, 11, 10, 3], 2, 11), Some(11), "it did come from there");
+        // From here on the one it came from is gone.
+        assert_eq!(back(&[1, 2, 11, 10, 3], 3, 9), Some(2), "past the one of another window");
+        assert_eq!(back(&[11, 10, 12, 3], 1, 9), Some(3), "nothing to the left");
+        assert_eq!(back(&[11, 10, 12], 1, 9), None);
+        assert_eq!(back(&[10], 0, 9), None);
+        assert_eq!(back(&[], 0, 9), None);
     }
     #[test]
     fn enters_once_it_has_stayed_large() {

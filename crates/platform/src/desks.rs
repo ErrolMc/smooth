@@ -56,10 +56,13 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
     }
     Desks { all, shown: ids.iter().position(|i| i == shown).unwrap_or(0) }
 }
+/// What a desktop was called, by us or by somebody else. Nothing if it only has its number.
+pub(crate) fn called(id: &str) -> String {
+    util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into()
+}
 fn read() -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
-    let name = |id: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into();
-    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), name)
+    sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), called)
 }
 
 struct Event(HANDLE);
