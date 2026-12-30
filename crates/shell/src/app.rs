@@ -2276,7 +2276,9 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        let desks = on && self.reorders();
+        keys::DESKS.store(desks, Relaxed);
+        if win_only || alt_tab || desks || on && (g.win_key || g.media_keys || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2563,13 +2565,23 @@ impl App {
     fn exe_of(&self, h: isize) -> String {
         self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.exe.to_lowercase()).unwrap_or_default()
     }
+    /// May desktops be put in another order, on this Windows?
+    pub fn reorders(&self) -> bool {
+        self.st.cfg.spaces.reorder && !self.run.hands_off && os::spaces::known(util::build())
+    }
+    pub fn at_spaces(&self, c: os::spaces::Cmd) {
+        if let Some(to) = &self.to.spaces {
+            let _ = to.send(c);
+        }
+    }
     /// Give the window in front a desktop of its own, or bring some back. Others do that; here it is only decided.
     fn set_apart(&mut self) {
         let want = &self.st.cfg.spaces;
         // Windows slides all screens at once. With several of them, a video on one would take away what is on the others.
         let on = want.apart != Apart::Off && !self.run.hands_off && self.st.displays.len() <= 1;
+        let wanted = on || self.reorders();
         if self.to.spaces.is_none() {
-            if !on && !std::mem::take(&mut self.left_apart) {
+            if !wanted && !std::mem::take(&mut self.left_apart) {
                 return;
             }
             self.apart = Default::default();
@@ -2596,7 +2608,7 @@ impl App {
             Some(d) => self.later(Tick::Apart, d.as_millis() as u64 + 1),
             None => self.cancel(Tick::Apart),
         }
-        if !on && self.apart.done() {
+        if !wanted && self.apart.done() {
             self.to.spaces = None;
         }
     }
@@ -2614,6 +2626,13 @@ impl App {
             Said::Left(h, seen) => {
                 front = seen.then_some(h);
                 self.apart.left(h);
+            }
+            Said::Placed(true) => return,
+            Said::Placed(false) => {
+                // Read them again: the bar may show an order that they never got.
+                self.to.desks = None;
+                self.dirty |= topic::APPS;
+                return self.say(tr("Virtual desktops"), tr("That did not work"));
             }
         }
         if let Some(h) = front.filter(|h| wins::foreground() != *h && wins::exists(*h) && !wins::minimized(*h)) {
@@ -3611,6 +3630,7 @@ impl App {
         }
         if was.spaces != now.spaces {
             self.reserve();
+            self.take_keys();
             self.set_apart();
         }
         if !now.alerts.shots || !now.feeds.clipboard {

@@ -555,9 +555,15 @@ pub fn desk_name(st: &State, n: usize) -> String {
         name => format!("{} · {name}", n + 1),
     }
 }
+/// The picture of a desktop on the bar.
+pub fn desk_dot(id: &str) -> String {
+    format!("desk:{id}")
+}
 fn desks(f: &mut Flow, st: &State) {
     let (c, edge) = (f.c, st.cfg.bar.edge);
     f.gap(8.0);
+    // A number says which place it is, and that does not move.
+    let moves = st.cfg.spaces.reorder && !st.cfg.bar.locked && st.cfg.bar.desktops == Desks::Dots && st.desks.all.len() > 1 && smooth_platform::spaces::known(smooth_platform::util::build());
     for (n, d) in st.desks.all.iter().enumerate() {
         let on = n == st.desks.shown;
         let w = if st.cfg.bar.desktops == Desks::Numbers || on { 26.0 } else { 18.0 };
@@ -567,10 +573,11 @@ fn desks(f: &mut Flow, st: &State) {
             s.alt = Act::Open(What::Menu(Menu::Desktops));
             s.role = Role::Radio(on);
             s.tip = Some(name);
+            s.drag = moves.then(|| d.id.clone());
             if st.cfg.bar.desktops == Desks::Dots {
                 let (w, col) = if on { (20.0, c.accent) } else { (7.0, c.faint) };
                 // It keeps its identity, so it stretches when it becomes the one that is shown.
-                return ui.out.sprites.push(Sprite { key: format!("desk:{}", d.id), r: cell(r, edge, w, 7.0), draw: Drawn::Dot(col), badge: None, magnify: false });
+                return ui.out.sprites.push(Sprite { key: desk_dot(&d.id), r: cell(r, edge, w, 7.0), draw: Drawn::Dot(col), badge: None, magnify: false });
             }
             if on {
                 ui.p.fill(r.center(22.0, 22.0), 11.0, c.accent);

@@ -51,6 +51,8 @@ pub enum Grab {
     Scroll(Slot, f32),
     /// An app being moved along the bar, by its picture.
     App(String, isize),
+    /// A virtual desktop being moved among the others by its dot: which one, its window, and where it was.
+    Desk(String, isize, usize),
     /// A tile of Start, and its picture once it moves.
     Start {
         win: isize,
@@ -236,6 +238,16 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, at);
                     }
+                    (Slot::Bar(Island::Desktops), Some(id)) => {
+                        let Some(from) = self.st.desks.all.iter().position(|d| d.id == id).filter(|_| far > APP_DRAG) else { return };
+                        let (slot, place) = (*slot, *place);
+                        self.hide_tip();
+                        self.squeeze(n, slot, false);
+                        self.feel(n, slot, place, None);
+                        self.point(n, None);
+                        self.grab = Grab::Desk(id, h, from);
+                        self.drag_desk(n, at);
+                    }
                     (slot, Some(key)) if far > APP_DRAG && *slot != Slot::Bar(Island::Apps) && !self.st.cfg.bar.locked => {
                         let (slot, place) = (*slot, *place);
                         self.hide_tip();
@@ -282,6 +294,7 @@ impl App {
                 self.scroll_to(n, slot, y - d);
             }
             Grab::App(..) => self.drag_app(n, at),
+            Grab::Desk(..) => self.drag_desk(n, at),
             Grab::Start { .. } => self.drag_pin(n, x, y),
             Grab::Rim(i, px, py) => {
                 if (x - px).hypot(y - py) > ISLAND_DRAG && self.can_drag(n, *i) {
@@ -848,6 +861,7 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::Desk(id, _, from) => self.drop_desk(n, id, from),
             Grab::Start { win, .. } => {
                 self.cancel(Tick::StartGroup);
                 self.dirty |= topic::SEARCH;
@@ -885,6 +899,11 @@ impl App {
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
+                }
+            }
+            Grab::Desk(id, win, from) => {
+                if let Some(n) = self.index(win) {
+                    self.drop_desk(n, id, from);
                 }
             }
             Grab::Start { win, .. } => {
@@ -1048,6 +1067,30 @@ impl App {
         let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
+        }
+    }
+    fn drag_desk(&mut self, n: usize, x: f32) {
+        let Grab::Desk(id, ..) = &self.grab else { return };
+        let (id, scale, edge) = (id.clone(), self.screens[n].scale, self.screens[n].edge);
+        let Some(s) = self.screens[n].surface(Slot::Bar(Island::Desktops)) else { return };
+        let start = edge.turn((s.rect.x, s.rect.y)).0;
+        // In the order of the desktops, which can be from right to left.
+        let way = if crate::layout::mirrored(&self.st) { -1.0 } else { 1.0 };
+        let all: Vec<(&String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.as_ref()?, way * (edge.turn(p.r.center_point()).0 + start)))).collect();
+        let (Some(from), Some(first), Some(last)) = (all.iter().position(|d| *d.0 == id), all.first(), all.last()) else { return };
+        let at = way * (way * x).max(first.1).min(last.1) - start;
+        let to = drop_index(&all.iter().map(|d| d.1).collect::<Vec<_>>(), from, way * x);
+        let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Desktops), |_, s| s.page.carry(edge, &crate::views::bar::desk_dot(&id), at, scale));
+        // The others make room. Windows hears of it once, at the end.
+        if self.st.desks.put(&id, to) {
+            self.dirty |= topic::APPS;
+        }
+    }
+    fn drop_desk(&mut self, n: usize, id: String, from: usize) {
+        let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Desktops), |_, s| s.page.held = None);
+        self.dirty |= topic::APPS;
+        if let Some(at) = self.st.desks.all.iter().position(|d| d.id == id).filter(|at| *at != from) {
+            self.at_spaces(smooth_platform::spaces::Cmd::Place(id, at));
         }
     }
     /// Can this island be dragged now? The settings may stay open meanwhile: they are what says that it can.
@@ -1787,6 +1830,7 @@ impl App {
         };
         match k {
             Key::Language => self.look_at_keyboard(),
+            Key::MoveDesk(right) => self.at_spaces(smooth_platform::spaces::Cmd::Shift(if right { 1 } else { -1 })),
             Key::Win => toggle(self, What::Start, true),
             Key::System => {
                 let here = self.here();

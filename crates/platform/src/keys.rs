@@ -41,6 +41,8 @@ pub enum Key {
     Language,
     /// Caps Lock, or Num Lock with `true`, was pressed and is on from now, or off.
     Lock(bool, bool),
+    /// Ctrl+Win+Shift and an arrow: this desktop changes places with the next one; true goes to the right.
+    MoveDesk(bool),
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
 }
@@ -57,6 +59,8 @@ pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static SEARCH: AtomicBool = AtomicBool::new(false);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
+/// Whether `Key::MoveDesk` is wanted.
+pub static DESKS: AtomicBool = AtomicBool::new(false);
 /// Whether anybody wants to know of `Key::Language`: 1 for another language, 2 also for another way to write the same one.
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Whether anybody wants to know of `Key::Lock`.
@@ -146,6 +150,7 @@ struct On {
     clips: bool,
     search: bool,
     notes: bool,
+    desks: bool,
     switching: bool,
     /// This is the key above Tab, and Alt with it is ours. What it types depends on the keyboard.
     above_tab: bool,
@@ -342,6 +347,11 @@ impl Machine {
                 self.kept = true;
                 return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::Sound) };
             }
+            if on.desks && !self.alt && ctrl && self.shift && matches!(v, VK_LEFT | VK_RIGHT) {
+                self.kept = true;
+                // Once for every press: each is a change for all windows, and Explorer needs time for it.
+                return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::MoveDesk(v == VK_RIGHT)) };
+            }
             if !self.alt && !ctrl {
                 let k = match vk {
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
@@ -517,6 +527,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     clips: CLIPS.load(Relaxed),
                     search: SEARCH.load(Relaxed),
                     notes: NOTES.load(Relaxed),
+                    desks: DESKS.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     // By its place on the keyboard.
                     above_tab: k.scanCode == 0x29 && !k.flags.contains(LLKHF_EXTENDED) && SAME_APP.load(Relaxed),
@@ -625,8 +636,21 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On =
-        On { win_only: false, win: true, their_start: false, alt_tab: true, volume: true, clips: true, search: true, notes: true, switching: false, above_tab: false, deaf: false, locked: false };
+    const ALL: On = On {
+        win_only: false,
+        win: true,
+        their_start: false,
+        alt_tab: true,
+        volume: true,
+        clips: true,
+        search: true,
+        notes: true,
+        desks: false,
+        switching: false,
+        above_tab: false,
+        deaf: false,
+        locked: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -1085,6 +1109,27 @@ mod tests {
                 assert_eq!(run(&mut m, on, &[(LWIN, true), (LWIN, false)])[1].key, Some(Key::Win));
             }
         }
+    }
+    #[test]
+    fn a_desktop_is_moved_with_shift() {
+        const CTRL: u16 = VK_LCONTROL.0;
+        const SHIFT: u16 = VK_LSHIFT.0;
+        let (left, right) = (VK_LEFT.0, VK_RIGHT.0);
+        let on = On { desks: true, ..ALL };
+        let arrows = [(right, true), (right, true), (right, false), (left, true), (left, false)];
+        for with in [[CTRL, LWIN, SHIFT], [LWIN, CTRL, SHIFT], [SHIFT, LWIN, CTRL], [CTRL, SHIFT, LWIN], [LWIN, SHIFT, CTRL]] {
+            let keys: Vec<_> = with.map(|k| (k, true)).into_iter().chain(arrows).chain(with.map(|k| (k, false))).collect();
+            let mut m = Machine::default();
+            let v = run(&mut m, &on, &keys);
+            assert_eq!(v.iter().filter_map(|v| v.key).collect::<Vec<_>>(), [Key::MoveDesk(true), Key::MoveDesk(false)], "{with:x?}: once for each press, and no Start");
+            // Windows sees none of the arrows, and all of the others.
+            assert_eq!(v.iter().map(|v| v.swallow).collect::<Vec<_>>(), [[false; 3].as_slice(), &[true; 5], &[false; 3]].concat());
+            assert!(v[3].mask && v[6].mask);
+            assert_eq!(run(&mut m, &on, &[(LWIN, true), (LWIN, false)])[1].key, Some(Key::Win));
+        }
+        // Without Shift, with Alt, or switched off they go to Windows.
+        let quiet = |on: &On, with: &[u16]| run(&mut Machine::default(), on, &with.iter().map(|k| (*k, true)).chain(arrows).collect::<Vec<_>>()).iter().all(|v| !v.swallow && v.key.is_none());
+        assert!(quiet(&on, &[CTRL, LWIN]) && quiet(&on, &[CTRL, LWIN, SHIFT, ALT]) && quiet(&on, &[CTRL, SHIFT]) && quiet(&ALL, &[CTRL, LWIN, SHIFT]));
     }
     #[test]
     fn no_key_is_tried_out_where_windows_takes_them() {

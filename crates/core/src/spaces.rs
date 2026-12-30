@@ -108,6 +108,11 @@ impl Watch {
     }
 }
 
+/// Where a desktop ends up after these steps to the right, or to the left if less than 0. It stops at both ends.
+pub fn shifted(from: usize, count: usize, steps: &[isize]) -> usize {
+    steps.iter().fold(from, |at, by| at.saturating_add_signed(*by).min(count.saturating_sub(1)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,6 +136,15 @@ mod tests {
         w
     }
 
+    #[test]
+    fn a_desktop_stops_at_both_ends() {
+        assert_eq!(shifted(1, 4, &[1]), 2);
+        assert_eq!(shifted(1, 4, &[1, 1, -1]), 2);
+        // Pressed too often at the end, one back is one back.
+        assert_eq!(shifted(2, 4, &[1, 1, 1, 1, -1]), 2);
+        assert_eq!(shifted(1, 4, &[-1, -1, -1, 1]), 1);
+        assert_eq!([shifted(0, 1, &[1]), shifted(0, 0, &[1, -1])], [0, 0]);
+    }
     #[test]
     fn enters_once_it_has_stayed_large() {
         let (mut w, t) = (ready(), Instant::now());

@@ -3,7 +3,8 @@
 //! through one that has changed breaks the memory of this program, so nothing here is called on a build that nobody has looked at.
 use crate::util::hwnd;
 use crate::{util, wins, Post};
-use smooth_core::spaces::{Seen, Space};
+use smooth_core::layout::move_item;
+use smooth_core::spaces::{shifted, Seen, Space};
 use smooth_core::store;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -135,6 +136,8 @@ pub struct Spaces {
     link: Option<Link>,
     /// When something was changed last.
     changed: Option<Instant>,
+    /// All of them, when one was last put somewhere else.
+    known: Vec<GUID>,
 }
 impl Spaces {
     /// Nothing on a build that is not known.
@@ -142,7 +145,7 @@ impl Spaces {
         Self::on(util::build())
     }
     fn on(build: u32) -> Option<Spaces> {
-        known(build).then_some(Spaces { link: None, changed: None })
+        known(build).then_some(Spaces { link: None, changed: None, known: vec![] })
     }
     fn ask<T>(&mut self, f: impl Fn(&Link) -> Result<T>) -> Result<T> {
         let old = self.link.is_some();
@@ -187,13 +190,31 @@ impl Spaces {
     }
     /// Give a desktop its place, counted from 0. May take a moment, see `QUIET`.
     pub fn place(&mut self, desk: GUID, at: usize) -> Result<()> {
-        let all = self.all()?.0;
+        let mut all = self.all()?.0;
         let at = at.min(all.len().saturating_sub(1));
-        if all.get(at) == Some(&desk) {
+        let from = all.iter().position(|d| *d == desk).ok_or(Error::from(TYPE_E_ELEMENTNOTFOUND))?;
+        if from == at {
             return Ok(());
         }
+        // Somebody else has made one or taken one away, maybe just now.
+        if !self.known.is_empty() && self.known != all {
+            self.changed = Some(Instant::now());
+        }
+        self.settle();
+        self.change(|l| unsafe { l.manager.move_desktop(l.desk(desk)?.as_raw(), at as u32) }.ok())?;
+        move_item(&mut all, from, at);
+        self.known = all;
+        Ok(())
+    }
+    /// Wait until a desktop may get another place.
+    fn settle(&self) {
         std::thread::sleep(rest(self.changed.map(|c| c.elapsed())));
-        self.change(|l| unsafe { l.manager.move_desktop(l.desk(desk)?.as_raw(), at as u32) }.ok())
+    }
+    /// The same for the one that is shown, so many steps to the right or the left.
+    pub fn shift(&mut self, steps: &[isize]) -> Result<()> {
+        let (all, shown) = self.all()?;
+        let desk = *all.get(shown).ok_or(Error::from(TYPE_E_ELEMENTNOTFOUND))?;
+        self.place(desk, shifted(shown, all.len(), steps))
     }
     /// Put a window on a desktop, whoever it belongs to.
     pub fn take(&mut self, window: isize, to: GUID) -> Result<()> {
@@ -222,6 +243,10 @@ pub enum Cmd {
         zoomed: bool,
     },
     Leave(Space),
+    /// Put the desktop that is shown so many places further to the right, or to the left if it is less than 0.
+    Shift(isize),
+    /// Give a desktop its place, by its name in the registry.
+    Place(String, usize),
 }
 #[derive(Clone, Debug)]
 pub enum Said {
@@ -232,6 +257,8 @@ pub enum Said {
     Stayed(isize, u32, bool),
     /// `true`: it is back on the desktop that is shown now.
     Left(isize, bool),
+    /// Whether a desktop could be put somewhere else.
+    Placed(bool),
 }
 
 /// How long the picture slides from one desktop to the next. The one that was left is not taken away under it.
@@ -249,8 +276,25 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
         let mut k = Keeper { spaces, kept: store::load(&file), file };
         k.tidy();
         post(Said::Found(k.kept.clone()));
-        for cmd in rx {
+        let mut next: Option<Cmd> = None;
+        while let Some(cmd) = next.take().or_else(|| rx.recv().ok()) {
             post(match cmd {
+                Cmd::Shift(by) => {
+                    // What is pressed until it may move is one move together.
+                    k.spaces.settle();
+                    let mut steps = vec![by];
+                    while let Ok(c) = rx.try_recv() {
+                        match c {
+                            Cmd::Shift(by) => steps.push(by),
+                            c => {
+                                next = Some(c);
+                                break;
+                            }
+                        }
+                    }
+                    Said::Placed(k.spaces.shift(&steps).is_ok())
+                }
+                Cmd::Place(id, at) => Said::Placed(k.spaces.place(guid(&id), at).is_ok()),
                 Cmd::Enter { window, pid, zoomed } => k.enter(window, pid, zoomed).map_or_else(|again| Said::Stayed(window, pid, again), Said::Entered),
                 Cmd::Leave(s) => Said::Left(s.window, k.leave(&s)),
             });
@@ -262,9 +306,9 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
 fn hex(id: GUID) -> String {
     format!("{:032x}", id.to_u128())
 }
-/// What cannot be read is on no list of desktops.
+/// Also as the registry has it, in braces. What cannot be read is on no list of desktops.
 fn guid(s: &str) -> GUID {
-    GUID::from_u128(u128::from_str_radix(s, 16).unwrap_or(0))
+    GUID::from_u128(u128::from_str_radix(&s.replace(['{', '-', '}'], ""), 16).unwrap_or(0))
 }
 
 struct Keeper {
@@ -393,6 +437,7 @@ mod tests {
     fn a_desktop_can_be_written_down() {
         let id = GUID::from_u128(0x05188328_7993_4343_8722_ec43daa9d372);
         assert_eq!((hex(id).as_str(), guid(&hex(id))), ("05188328799343438722ec43daa9d372", id));
+        assert_eq!(guid("{05188328-7993-4343-8722-EC43DAA9D372}"), id);
         assert_eq!([guid(""), guid("no"), guid(&"f".repeat(40))], [GUID::zeroed(); 3]);
     }
     #[test]
@@ -422,7 +467,7 @@ mod tests {
     }
     /// Past the list on purpose: this is how a build gets onto it.
     fn anyway() -> Spaces {
-        Spaces { link: None, changed: None }
+        Spaces { link: None, changed: None, known: vec![] }
     }
     fn start() -> Spaces {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -495,6 +540,67 @@ mod tests {
         s.remove(made, before[from]).unwrap();
         assert!(went.iter().all(|w| w.as_ref().is_ok_and(|w| *w)), "{went:?}");
         assert_eq!(s.all().unwrap(), (before, from), "all as before");
+    }
+    /// The whole way, from the keys to Explorer. All desktops have their old places in the end.
+    #[test]
+    #[ignore = "presses keys and moves the desktop that is shown"]
+    fn the_shortcut_moves_the_desktop() {
+        use crate::keys::{self, Key};
+        use std::sync::Arc;
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let mut s = start();
+        let (before, shown) = s.all().unwrap();
+        assert!(before.len() > 2 && shown + 2 < before.len(), "needs two more to the right");
+        let (tx, said) = channel();
+        let to = super::start(std::env::temp_dir().join("smooth-no-spaces.json"), Arc::new(move |x| drop(tx.send(x)))).unwrap();
+        assert!(matches!(said.recv_timeout(Duration::from_secs(5)), Ok(Said::Found(k)) if k.is_empty()));
+        keys::DESKS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (tx, pressed) = channel();
+        keys::start(Arc::new(move |k| {
+            if let Key::MoveDesk(right) = k {
+                let _ = to.send(Cmd::Shift(if right { 1 } else { -1 }));
+            }
+            let _ = tx.send(k);
+        }));
+        let press = |arrows: &[VIRTUAL_KEY]| {
+            let with = [VK_LCONTROL, VK_LWIN, VK_LSHIFT];
+            let down = with.iter().map(|k| (*k, false));
+            let all: Vec<_> = down.chain(arrows.iter().flat_map(|k| [(*k, false), (*k, true)])).chain(with.iter().rev().map(|k| (*k, true))).collect();
+            for (k, up) in all {
+                let mut flags = if up { KEYEVENTF_KEYUP } else { Default::default() };
+                if matches!(k, VK_LEFT | VK_RIGHT | VK_LWIN) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() } } };
+                assert_eq!(unsafe { SendInput(&[i], size_of::<INPUT>() as i32) }, 1);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let front = wins::foreground();
+        let at = |s: &mut Spaces, by: usize| {
+            assert!(matches!(said.recv_timeout(Duration::from_secs(5)), Ok(Said::Placed(true))));
+            // Whatever else is said belongs to the same presses.
+            std::thread::sleep(Duration::from_millis(700));
+            while let Ok(x) = said.try_recv() {
+                assert!(matches!(x, Said::Placed(true)), "{x:?}");
+            }
+            let mut want = before.clone();
+            smooth_core::layout::move_item(&mut want, shown, shown + by);
+            assert_eq!(s.all().unwrap(), (want, shown + by));
+        };
+        press(&[VK_RIGHT]);
+        at(&mut s, 1);
+        press(&[VK_LEFT]);
+        at(&mut s, 0);
+        // Four at once, and as many places further as they come to.
+        press(&[VK_RIGHT, VK_RIGHT, VK_LEFT, VK_RIGHT]);
+        at(&mut s, 2);
+        press(&[VK_LEFT, VK_LEFT]);
+        at(&mut s, 0);
+        keys::stop();
+        let keys: Vec<_> = pressed.try_iter().collect();
+        assert!(keys.len() == 8 && keys.iter().all(|k| matches!(k, Key::MoveDesk(_))), "{keys:?}");
+        assert_eq!(wins::foreground(), front, "no Start menu, and the same window in front");
     }
     #[test]
     #[ignore = "ends Explorer, with all windows of folders"]

@@ -344,6 +344,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "general.replace_taskbar",
             "games.step_aside",
             "spaces.apart",
+            "spaces.reorder",
             "tools.task_manager",
             "tools.file_manager",
             "tools.settings",
@@ -565,6 +566,7 @@ fn apart(l: &mut List) {
     }
     let sub = if st.displays.len() > 1 { "Only with a single screen" } else { "Next to the one the app came from, while it fills the screen" };
     l.pick("Give apps their own desktop", sub, picks!(cfg.spaces.apart, spaces.apart; tr("Off") => Apart::Off, "Full screen" => Apart::Full, "Also maximised" => Apart::Maximised));
+    l.toggle("Reorder desktops", "Ctrl+Win+Shift+Left or Right, or drag their dots on the bar", cfg.spaces.reorder, |c| c.spaces.reorder ^= true);
 }
 
 /// The three programs of Windows another one can take the place of.

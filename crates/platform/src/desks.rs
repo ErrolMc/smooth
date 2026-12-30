@@ -2,6 +2,7 @@
 //! are only its shortcuts.
 use crate::keys::shortcut;
 use crate::{util, Post};
+use smooth_core::layout::move_item;
 use std::sync::Arc;
 use std::time::Duration;
 use windows::core::HSTRING;
@@ -24,6 +25,16 @@ pub struct Desk {
 pub struct Desks {
     pub all: Vec<Desk>,
     pub shown: usize,
+}
+impl Desks {
+    /// Show this one at another place, before Windows has put it there. Whether that changes anything.
+    pub fn put(&mut self, id: &str, at: usize) -> bool {
+        let Some(from) = self.all.iter().position(|d| d.id == id).filter(|from| *from != at && at < self.all.len()) else { return false };
+        let shown = self.all.get(self.shown).map(|d| d.id.clone());
+        move_item(&mut self.all, from, at);
+        self.shown = self.all.iter().position(|d| Some(&d.id) == shown.as_ref()).unwrap_or(0);
+        true
+    }
 }
 impl Default for Desks {
     fn default() -> Self {
@@ -135,6 +146,17 @@ pub fn task_view() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_one_that_is_shown_stays_the_one_that_is_shown() {
+        let mut d = Desks { all: ["a", "b", "c"].map(|id| Desk { id: id.into(), name: String::new() }).into(), shown: 1 };
+        let now = |d: &Desks| (d.all.iter().map(|d| d.id.as_str()).collect::<String>(), d.shown);
+        assert!(d.put("a", 2));
+        assert_eq!(now(&d), ("bca".into(), 0));
+        assert!(d.put("b", 1));
+        assert_eq!(now(&d), ("cba".into(), 1));
+        assert!(!d.put("b", 1) && !d.put("b", 3) && !d.put("x", 0));
+        assert_eq!(now(&d), ("cba".into(), 1));
+    }
     #[test]
     fn desktops_as_windows_writes_them_down() {
         let one = [0xE9, 0x7D, 0xC4, 0x1E, 0xD0, 0x7F, 0x08, 0x49, 0xBB, 0x01, 0x0D, 0x64, 0xAB, 0x0A, 0xFC, 0x7A];
