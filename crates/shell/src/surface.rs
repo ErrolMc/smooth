@@ -637,7 +637,7 @@ impl Page {
                     kids.InsertAtTop(&f.visual)?;
                     self.ring = Some(f);
                 }
-                let spring = ring_spring(cx.motion.follow(), !self.out.thumbs.is_empty());
+                let spring = ring_spring(cx.motion.follow(), !self.out.thumbs.is_empty() || !self.out.stage.is_empty());
                 self.ring.as_ref().unwrap().go(px(r, k), q * k, spring, Duration::ZERO)?;
             }
             None => {
@@ -750,6 +750,9 @@ impl Page {
         let (long, deep) = edge.turn((self.size.w, self.size.h));
         let list = std::mem::take(&mut self.out.sprites);
         let first = self.sprites.is_empty();
+        // As those of the pictures that they travel with.
+        let still = cx.st.overview.as_ref().is_some_and(|o| o.still);
+        let follow = if self.out.roams { cx.motion.page().filter(|_| !still) } else { cx.motion.follow() };
         let mut old = std::mem::take(&mut self.sprites);
         for s in &list {
             let r = px(s.r, k);
@@ -783,6 +786,8 @@ impl Page {
                         // Twice the pixels where the picture may grow.
                         let more = if s.magnify { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
+                            // Only this one is something to read.
+                            p.mirror(cx.st.rtl && matches!(s.draw, Drawn::Label(_)));
                             let a = p.area();
                             draw_sprite(p, &cx.st.pal, &s.draw, a)
                         })?;
@@ -803,7 +808,7 @@ impl Page {
                         }
                     }
                     if self.held.as_deref() != Some(&s.key) {
-                        glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
+                        glide(holder, r.x, r.y, follow.filter(|_| !fresh))?;
                     }
                     if fresh && !first {
                         fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;

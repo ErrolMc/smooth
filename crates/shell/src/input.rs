@@ -67,6 +67,13 @@ pub enum Grab {
     Island(Island, f32),
     /// A window hanging on the pointer by its picture.
     Window,
+    /// A window hanging on the pointer by its picture in the overview: where that was, which part of it is held, and how small it gets.
+    Carry {
+        window: isize,
+        from: Rect,
+        grip: (f32, f32),
+        small: f32,
+    },
     /// Pressed beside the switcher, which is gone. Whoever lies there is not to get the release alone.
     Beside,
     /// The settings, taken where there is nothing to click: where the pointer was, and how far from the middle they were.
@@ -278,6 +285,15 @@ impl App {
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
                     }
+                    (Slot::Sheet, None) if far > WINDOW_DRAG && self.panel() == Some(&What::Overview) => {
+                        let (place, from) = (*place, (*px, *py));
+                        let Some(Act::Window(w)) = self.screens[n].spot(Slot::Sheet, place).map(|(s, _)| s.act.clone()) else { return };
+                        let Some(grab) = self.take_window(n, w, from) else { return };
+                        self.feel(n, Slot::Sheet, place, None);
+                        self.point(n, None);
+                        self.grab = grab;
+                        self.carry(n, x, y);
+                    }
                     _ => {}
                 }
             }
@@ -302,6 +318,7 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
+            Grab::Carry { .. } => self.carry(n, x, y),
             Grab::Window | Grab::Beside => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
@@ -461,6 +478,13 @@ impl App {
             let chosen = over.filter(|_| !self.st.cfg.switcher.by_click);
             if let Some(i) = self.st.switch.iter().position(|x| Some(*x) == chosen).filter(|i| *i != self.st.selected) {
                 self.st.selected = i;
+                self.dirty |= topic::VIEW;
+            }
+        }
+        if self.panel() == Some(&What::Overview) {
+            // Its button lies on a picture of ours, which hides the light that others get.
+            let over = spot.as_ref().and_then(|s| if let Act::CloseWindow(h) = s.act { Some(h) } else { None });
+            if std::mem::replace(&mut self.st.pointed, over) != over {
                 self.dirty |= topic::VIEW;
             }
         }
@@ -647,7 +671,7 @@ impl App {
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         self.dropping = false;
-        if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. }) {
+        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Tray | Grab::Start { .. }) {
             // Any other button means "never mind".
             win::capture(None);
             return self.let_go();
@@ -716,6 +740,11 @@ impl App {
                 }
                 win::capture(Some(h));
                 self.grab = Grab::Sheet((x, y), self.st.settings_at);
+                return;
+            }
+            if slot == Slot::Sheet && self.panel() == Some(&What::Overview) {
+                win::capture(Some(h));
+                self.grab = Grab::Beside;
                 return;
             }
             // On an empty part of the bar the right button still means the bar's menu.
@@ -801,7 +830,7 @@ impl App {
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         // A fast drag can arrive as a press and a release without an intervening move.
-        if matches!(self.grab, Grab::Window | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
+        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
             self.moved(h, sx, sy);
         }
         let (x, y) = self.screens[n].desktop_point(sx, sy);
@@ -850,6 +879,8 @@ impl App {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::One(_, w) if self.st.cfg.bar.middle_click_closes => self.act(Act::CloseWindow(w), at),
                         Act::App(id) | Act::One(id, _) => self.act(Act::NewWindow(id), at),
+                        Act::Window(w) | Act::CloseWindow(w) if self.panel() == Some(&What::Overview) => self.act(Act::CloseWindow(w), at),
+                        Act::Desktop(n) | Act::CloseDesk(n) if slot == Slot::Sheet => self.act(Act::CloseDesk(n), at),
                         Act::Window(w) | Act::CloseWindow(w) => self.close_window(w),
                         _ => {}
                     },
@@ -859,6 +890,7 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
+            Grab::Beside if button == Button::Left && self.beside_overview(n, x, y) => self.close(true),
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
             Grab::Desk(id, _, from) => self.drop_desk(n, id, from),
@@ -877,6 +909,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            Grab::Carry { .. } => self.drop_carried(button == Button::Left),
             Grab::Tray => self.drop_tray(false),
             _ => {}
         }
@@ -922,6 +955,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Carry { .. } => self.drop_carried(false),
             Grab::Tray => self.drop_tray(true),
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
@@ -1153,6 +1187,11 @@ impl App {
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
         if !self.modal_allows(slot) {
             return;
+        }
+        if slot == Slot::Sheet && self.panel() == Some(&What::Overview) {
+            // Down is on to the next one, as over their dots.
+            let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
+            return self.look_further(-steps as isize);
         }
         // Not those in a list, which has to scroll on when one of them comes along.
         let over = place.filter(|p| matches!(p, Place::Chrome(_))).and_then(|p| Some(self.screens[n].spot(slot, p)?.0.act.clone()));
@@ -1470,7 +1509,7 @@ impl App {
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
-        if matches!(self.grab, Grab::Start { .. }) {
+        if matches!(self.grab, Grab::Start { .. } | Grab::Carry { .. }) {
             self.key_used = true;
             if k == VK_ESCAPE {
                 win::capture(None);
@@ -1486,6 +1525,9 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
+        if !menu && self.panel() == Some(&What::Overview) && self.overview_key(k, self.focus.is_some()) {
+            return;
+        }
         let letters = self.shown.menu.as_ref().is_some_and(|m| m.what == What::Menu(Menu::Letters));
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
@@ -1831,6 +1873,10 @@ impl App {
         match k {
             Key::Language => self.look_at_keyboard(),
             Key::MoveDesk(right) => self.at_spaces(smooth_platform::spaces::Cmd::Shift(if right { 1 } else { -1 })),
+            Key::Overview(true) => toggle(self, What::Overview, false),
+            // As a swipe down does for Windows.
+            Key::Overview(false) if self.panel() == Some(&What::Overview) => self.close(true),
+            Key::Overview(false) => self.show_desktop(),
             Key::Win => toggle(self, What::Start, true),
             Key::System => {
                 let here = self.here();

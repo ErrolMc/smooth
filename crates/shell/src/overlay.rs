@@ -3,18 +3,19 @@ use crate::clips::Flight;
 use crate::layout;
 use crate::state::*;
 use crate::surface::{px, Cx, Place, Surface};
-use crate::ui::{Ctx, Spot};
+use crate::ui::{Ctx, Origin, Spot};
 use crate::views;
 use crate::win;
+use smooth_compose::glass::fade;
 use smooth_compose::painter::Shared;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
-use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
+use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Shot, Thumbs};
 use smooth_core::color::Color;
 use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop};
 use smooth_core::layout::Seat;
 use smooth_core::{rect, Rect};
-use smooth_motion::Motion;
+use smooth_motion::{Motion, Spring};
 use smooth_platform::taskbar::{strip_rect, Strip};
 use smooth_platform::util::Monitor;
 use smooth_platform::wins::Landing;
@@ -102,6 +103,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
             let middle = Seat { at: edge.turn(screen).0 / 2.0, ..Default::default() };
             layout::above(st, ctx, edge.place(screen, middle), s, 10.0)
         }
+        What::Overview => rect(0.0, 0.0, s.0, s.1),
         w if in_the_middle(w) => layout::middle(ctx, s),
         w if centred(st, w) => views::start::middle(st, ctx, s),
         What::StartFolder(_) => p.from.center(s.0, s.1),
@@ -119,7 +121,7 @@ fn centred(st: &State, w: &What) -> bool {
     *w == What::Start && st.cfg.search.start_at == StartAt::Middle
 }
 pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Overview)
 }
 
 /// Room around the bar for its shadow, for magnified apps and for the light where the pointer calls it.
@@ -240,7 +242,13 @@ pub struct Overlay {
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
-    thumbs_for: Vec<(isize, Rect)>,
+    thumbs_for: Vec<Shot>,
+    /// How the pictures of the overview move that are still to come.
+    thumbs_on: Option<Spring>,
+    /// The pictures of the overview are on their way back until then.
+    returning: Option<Instant>,
+    /// What lies behind the overview.
+    behind: Option<(ContainerVisual, Layer)>,
     strip: Option<Strip>,
     strip_tries: u8,
     pub bar: Vec<(Island, Surface)>,
@@ -334,6 +342,9 @@ impl Overlay {
             thumbs: Thumbs::new(show),
             thumbs_at: None,
             thumbs_for: vec![],
+            thumbs_on: None,
+            returning: None,
+            behind: None,
             strip: None,
             strip_tries: 0,
             bar: vec![],
@@ -442,11 +453,27 @@ impl Overlay {
         if let Some(b) = &self.band {
             b.style(&self.style, &st.pal)?;
         }
+        if let Some((_, l)) = &self.behind {
+            done = done.and(Self::paint_behind(&cx, l, (self.m.w as f32, self.m.h as f32)));
+        }
         self.target = None;
         if let Some((l, _)) = self.line.take() {
             self.bars.Children()?.Remove(&l.visual)?;
         }
         done.and(self.touch.tint(Self::glow(st)))
+    }
+
+    /// It has no edges in it, so few pixels do.
+    fn paint_behind(cx: &Cx, l: &Layer, (w, h): (f32, f32)) -> Result<()> {
+        l.paint((w / 8.0).ceil(), (h / 8.0).ceil(), 1.0, |p| views::overview::behind(p, cx.st, cx.ctx.monitor))?;
+        l.stretch()?;
+        l.visual.SetSize(Vector2 { X: w, Y: h })
+    }
+    /// Whether what is here slides along when Windows goes to another desktop, or is out of sight until it is there.
+    pub fn slides_along(&self, on: bool) {
+        for h in [self.show, self.input] {
+            win::excluded(h, !on);
+        }
     }
 
     /// Keep maximised windows off the bar.
@@ -758,6 +785,9 @@ impl Overlay {
         for (slot, want, anchor) in slots {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
+                    if let Some((_, l)) = self.behind.as_ref().filter(|_| p.what == What::Overview && dirty & views::topic::WALL != 0) {
+                        note(Self::paint_behind(&cx, l, size));
+                    }
                     let r = rect_of(&p);
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
                     // From one app to the next the pointer is waiting for the pictures.
@@ -805,6 +835,28 @@ impl Overlay {
                             continue;
                         }
                     };
+                    if p.what == What::Overview {
+                        let time = motion.popover();
+                        let mut enter = || -> Result<()> {
+                            let (v, l) = (self.gfx.compositor.CreateContainerVisual()?, self.gfx.layer()?);
+                            Self::paint_behind(&cx, &l, size)?;
+                            v.Children()?.InsertAtTop(&l.visual)?;
+                            self.panels.Children()?.InsertBelow(&v, &s.glass.root)?;
+                            fade(&v, Some(0.0), 1.0, time, Duration::ZERO)?;
+                            self.behind = Some((v, l));
+                            // It has no glass of its own.
+                            s.glass.bare(true, Duration::ZERO)?;
+                            s.glass.flat()?;
+                            if !time.is_zero() {
+                                s.glass.lift((0.0, -views::overview::DROP * self.scale), None)?;
+                                s.glass.lift((0.0, 0.0), motion.page())?;
+                            }
+                            s.glass.fade_in(time)
+                        };
+                        note(enter());
+                        *slot = Some(s);
+                        continue;
+                    }
                     if let Some(from) = source_was.filter(|_| panel.as_ref().is_some_and(|open| open.what == p.what)) {
                         note(s.unfold(&cx, Some(from)));
                         *slot = Some(s);
@@ -824,6 +876,19 @@ impl Overlay {
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
                     note(match s.what {
+                        What::Overview => {
+                            // As long as the pictures need to get back to their windows.
+                            let (time, on) = (motion.popover().mul_f32(1.6), motion.retreat().map(|s| Spring::new(s.omega * 1.5, 1.0)));
+                            self.thumbs.send_back(on);
+                            self.thumbs_at = None;
+                            self.returning = Some(Instant::now() + time);
+                            let gone = self.behind.take().map_or(Ok(()), |(v, _)| {
+                                let done = fade(&v, None, 0.0, time / 2, time / 2);
+                                self.fading_drags.push((v, Instant::now() + time));
+                                done
+                            });
+                            gone.and_then(|_| s.glass.lift((0.0, -views::overview::DROP * self.scale), on)).and_then(|_| s.glass.fade_out(time))
+                        }
                         What::StartFolder(_) => s.fold(motion, folder_icon),
                         _ => match source(&s.what, &self.bar) {
                             Some(to) => s.fold(motion, Some(to)),
@@ -837,7 +902,7 @@ impl Overlay {
         }
         note(self.haul(st, motion, shown.cargo.as_ref(), dirty));
         if self.cargo.is_none() {
-            self.pictures(motion);
+            self.pictures(motion, st.overview.as_ref().is_some_and(|o| o.still));
         }
         self.mask(st);
         failed
@@ -904,7 +969,7 @@ impl Overlay {
             self.thumbs_at = None;
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
+            self.thumbs.show(&list, None);
         }
 
         let k = self.scale;
@@ -935,6 +1000,24 @@ impl Overlay {
             (None, None) => {}
         }
         Ok(())
+    }
+    /// Where the overview has the large picture of a window.
+    pub fn staged(&self, window: isize) -> Option<Rect> {
+        let s = self.sheet.as_ref().filter(|s| s.what == What::Overview)?;
+        let large = |p: &&crate::ui::Staged| p.hwnd == window && !matches!(p.from, Some(Origin::Above(_)));
+        Some(s.page.out.stage.iter().find(large)?.r.offset(s.rect.x, s.rect.y))
+    }
+    /// The picture that has its place at `near` hangs on the pointer.
+    pub fn carry_picture(&mut self, window: isize, near: Rect, to: Rect) {
+        self.thumbs.carry(window, px(near, self.scale), px(to, self.scale));
+    }
+    /// It is let go of: back to its place, or it has another one now.
+    pub fn uncarry(&mut self, motion: Motion, stays: bool) {
+        if stays {
+            self.thumbs.put_back(motion.follow());
+        } else {
+            self.thumbs.let_fall();
+        }
     }
     /// The open popover and what is between it and the edge, on the desktop.
     pub fn nest(&self) -> Option<Rect> {
@@ -968,9 +1051,33 @@ impl Overlay {
     }
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand. They
     /// cannot travel with it: they go when it sets out, and come when it is there.
-    fn pictures(&mut self, motion: Motion) {
-        let list = self.wanted_pictures();
+    fn pictures(&mut self, motion: Motion, still: bool) {
+        let mut list = self.wanted_pictures();
         let now = Instant::now();
+        if self.returning.is_some() {
+            if list.is_empty() {
+                return;
+            }
+            self.returning = None;
+            self.thumbs.clear();
+        }
+        // Those of the overview do travel, and are there from the start.
+        if self.sheet.as_ref().is_some_and(|s| s.what == What::Overview) {
+            self.fit(now);
+            let on = motion.page().filter(|_| !still);
+            // To ask minimised windows for their size takes several frames, and all else would wait for that.
+            if self.thumbs_at.is_none() && !self.thumbs.any(&list) && list.iter().any(|s| s.size.is_none()) {
+                (self.thumbs_at, self.thumbs_on) = (Some(now + motion.popover()), motion.page());
+            }
+            self.thumbs_for.clear();
+            if self.thumbs_at.is_some() {
+                list.retain(|s| s.size.is_some());
+            }
+            if !self.thumbs.shows(&list) {
+                self.thumbs.show(&list, on);
+            }
+            return;
+        }
         let there = self.pop.as_ref().map_or(Duration::ZERO, |s| s.glass.left(now));
         let delay = if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover().max(there) };
         match plan_thumbs(&list, self.thumbs.shows(&list), self.thumbs_at, &self.thumbs_for, now, delay) {
@@ -994,9 +1101,23 @@ impl Overlay {
             }
         }
     }
-    fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
+    fn wanted_pictures(&self) -> Vec<Shot> {
         let k = self.scale;
-        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
+        let of = |s: &Surface| {
+            let here = |r: &Rect| px(r.offset(s.rect.x, s.rect.y), k);
+            let plain = s.page.out.thumbs.iter().map(|(h, r)| Shot::new(*h, here(r), 9.0 * k));
+            let staged = s.page.out.stage.iter().map(|p| {
+                let at = here(&p.r);
+                let from = p.from.map(|f| match f {
+                    Origin::Window(r) => here(&r),
+                    Origin::Above(by) => at.offset(0.0, -by * k),
+                });
+                let size = p.size.map(|(w, h)| ((w * k).round() as i32, (h * k).round() as i32));
+                Shot { source: p.hwnd, at, radius: p.radius * k, from, size }
+            });
+            plain.chain(staged).collect::<Vec<_>>()
+        };
+        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(of).collect()
     }
 
     /// How thick the part of a hidden bar is that waits for the pointer.
@@ -1467,11 +1588,17 @@ impl Overlay {
         if gone {
             self.freshen();
         }
+        if self.returning.is_some_and(|t| now >= t) {
+            self.returning = None;
+            // Its device too: that costs a little as long as it is there.
+            self.thumbs.recover();
+        }
+        soon(self.returning);
         if self.thumbs_at.is_some_and(|t| now >= t) {
             self.thumbs_at = None;
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
+            self.thumbs.show(&list, self.thumbs_on.take());
         }
         soon(self.thumbs_at);
         let panels = &self.panels;
@@ -1535,7 +1662,7 @@ enum ThumbPlan {
 
 /// Decide whether live window previews need a new reveal timer. Repeated refreshes while a popover
 /// is still opening must keep the first deadline instead of pushing it forward indefinitely.
-fn plan_thumbs(list: &[(isize, Rect)], shown: bool, pending_at: Option<Instant>, pending_for: &[(isize, Rect)], now: Instant, delay: Duration) -> ThumbPlan {
+fn plan_thumbs<T: PartialEq>(list: &[T], shown: bool, pending_at: Option<Instant>, pending_for: &[T], now: Instant, delay: Duration) -> ThumbPlan {
     if list.is_empty() {
         return ThumbPlan::Clear;
     }

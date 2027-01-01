@@ -203,6 +203,8 @@ pub enum Drawn {
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
+    /// The name of a window in the overview.
+    Label(crate::views::overview::Label),
     /// The mark of Start.
     Mark,
     /// The same as four plain squares.
@@ -220,10 +222,30 @@ impl PartialEq for Drawn {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
+            (Drawn::Label(a), Drawn::Label(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) | (Drawn::Squares, Drawn::Squares) => true,
             _ => false,
         }
     }
+}
+
+/// The live picture of a window in the overview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Staged {
+    pub hwnd: isize,
+    pub r: Rect,
+    pub radius: f32,
+    /// If it comes out of something, and goes back there.
+    pub from: Option<Origin>,
+    /// How large the window is, unless it is put away.
+    pub size: Option<(f32, f32)>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Origin {
+    /// Where the window really is.
+    Window(Rect),
+    /// So far above its place, like all that is around it.
+    Above(f32),
 }
 
 /// Everything a view declares besides what it paints.
@@ -244,6 +266,10 @@ pub struct Out {
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
+    /// More of them, each with corners of its own, which travel along with the sprites.
+    pub stage: Vec<Staged>,
+    /// What moves here has a long way to go.
+    pub roams: bool,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
@@ -260,6 +286,7 @@ impl Out {
         self.spots.iter_mut().for_each(|s| flip(&mut s.r));
         self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
+        self.stage.iter_mut().for_each(|s| flip(&mut s.r));
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
@@ -601,6 +628,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
+        Drawn::Label(l) => crate::views::overview::draw_label(p, c, l, r),
         // Four drops around a point, or four squares; the same in every language.
         Drawn::Mark | Drawn::Squares => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

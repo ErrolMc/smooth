@@ -73,6 +73,8 @@ pub enum Tick {
     Look,
     /// Has a window been in full screen long enough for a desktop of its own, or out of it?
     Apart,
+    /// Is there a desktop that was made for a window and that nobody needs any more?
+    Sweep,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -113,6 +115,12 @@ pub enum Tick {
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
+    /// Who has the keyboard while the overview is open?
+    Regain,
+    /// Windows has had its time to go to the desktop that the overview was left for.
+    Leave,
+    /// Does a window that was told to close in the overview have a question?
+    Asked,
     Apps,
     Files,
     Towns,
@@ -164,6 +172,8 @@ const GIVE_BACK: u32 = 3;
 const CODE: Duration = Duration::from_secs(45);
 /// How long the pill of an upright bar lies there for what has just begun.
 const TOLD: Duration = Duration::from_millis(3500);
+/// So long after windows or desktops have changed nothing slides any more, in ms.
+pub const SWEEP: u64 = 1200;
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 6 * 60 * 60_000;
 
@@ -289,7 +299,6 @@ pub struct App {
     pub unsaved: Unsaved,
     writer: store::Writer,
     lister: wins::Lister,
-    walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
     /// The files with limits of one's own.
@@ -350,7 +359,11 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     /// The windows with a desktop of their own.
-    apart: smooth_core::spaces::Watch,
+    pub apart: smooth_core::spaces::Watch,
+    /// The desktops that windows were on when somebody last asked, as Windows calls them.
+    pub homes: HashMap<isize, String>,
+    /// When Windows went to another desktop under the overview.
+    pub slid: Option<Instant>,
     /// Some were left behind by the last run. They are put right even if nobody wants new ones.
     left_apart: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
@@ -505,7 +518,6 @@ impl App {
             unsaved: Unsaved::default(),
             writer,
             lister: wins::Lister::default(),
-            walls: HashMap::new(),
             used_up: HashMap::new(),
             sources: vec![],
             agents: Default::default(),
@@ -541,6 +553,8 @@ impl App {
             revealed: None,
             game: false,
             apart: Default::default(),
+            homes: HashMap::new(),
+            slid: None,
             left_apart: file(SPACES).exists(),
             xbox: false,
             explorer: taskbar::main_bar(),
@@ -755,6 +769,9 @@ impl App {
             self.after(Tick::Restyle, 250 << self.unpainted);
             self.unpainted += 1;
         }
+        if let Some(o) = &mut self.st.overview {
+            o.still = false;
+        }
         self.take_off();
         if std::mem::take(&mut self.reveal) {
             if let Some((n, slot)) = self.front() {
@@ -840,7 +857,7 @@ impl App {
             self.cancel(Tick::Line);
         }
         self.sings = sings;
-        if self.st.cfg.bar.zone(Island::Desktops).is_none() && self.st.cfg.bar.scrolling != Scrolling::Desktops {
+        if self.st.cfg.bar.zone(Island::Desktops).is_none() && self.st.cfg.bar.scrolling != Scrolling::Desktops && !self.overviews() {
             self.to.desks = None;
         } else if self.to.desks.is_none() {
             self.to.desks = os::desks::watch(self.link.post(Msg::Desks));
@@ -1027,6 +1044,7 @@ impl App {
                 self.after(Tick::Look, self.pause());
             }
             Tick::Apart => self.set_apart(),
+            Tick::Sweep => self.sweep(),
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Peek => self.peek_now(),
@@ -1056,6 +1074,9 @@ impl App {
             Tick::Hold => self.finger_held(),
             Tick::Hop => self.hop(),
             Tick::Switcher => self.open_switcher(),
+            Tick::Regain => self.regain(),
+            Tick::Leave => self.left(),
+            Tick::Asked => self.questions(),
             Tick::Apps => {
                 self.apps_at = None;
                 self.refresh_apps();
@@ -1218,6 +1239,9 @@ impl App {
                 } else if !on {
                     if here(&self.shown.menu) {
                         self.close_menu();
+                    }
+                    if self.panel() == Some(&What::Overview) {
+                        self.later(Tick::Regain, 200);
                     }
                     if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
                         // What is typed now goes elsewhere.
@@ -1685,6 +1709,8 @@ impl App {
             Msg::Desks(d) => {
                 self.st.desks = d;
                 self.dirty |= topic::APPS;
+                self.desks_told();
+                self.after(Tick::Sweep, SWEEP);
             }
             Msg::Spaces(s) => self.moved_apart(s),
             Msg::Notes(e) => self.notes(e),
@@ -1932,7 +1958,7 @@ impl App {
             }
             Msg::Wallpaper(small, accent, blurred) => {
                 let other = replace_pictures(&mut st.desktops, small);
-                let glass = replace_pictures(&mut self.walls, blurred);
+                let glass = replace_pictures(&mut st.blurred, blurred);
                 let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
                 if accent != st.accent || glass {
                     st.accent = accent;
@@ -2045,13 +2071,13 @@ impl App {
         let solid = self.solid();
         let use_wall = self.wallpaper_glass();
         for s in &mut self.screens {
-            let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
+            let wall = self.st.blurred.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let glass = self.wallpaper_glass();
+        let glass = self.wallpaper_glass() || self.overviews();
         // The accent colour needs the main screen only.
         let n = if glass || self.st.cfg.bar.zone(Island::Wallpaper).is_some() { self.screens.len() } else { 1 };
         let v = self.screens.iter().take(n).map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect();
@@ -2075,6 +2101,9 @@ impl App {
         c.bar.bars(&self.st.displays.iter().map(|d| d.key.as_str()).collect::<Vec<_>>())
     }
     fn build(&mut self) -> Result<()> {
+        if self.st.overview.is_some() {
+            self.close(false);
+        }
         self.screens.clear();
         // A game that changes the resolution brings us here while it has the screen.
         let full = wins::fullscreen(wins::foreground());
@@ -2278,7 +2307,9 @@ impl App {
         keys::LOCKS.store(on && locks, Relaxed);
         let desks = on && self.reorders();
         keys::DESKS.store(desks, Relaxed);
-        if win_only || alt_tab || desks || on && (g.win_key || g.media_keys || clips || locks) {
+        let overview = on && self.overviews();
+        keys::OVERVIEW.store(overview, Relaxed);
+        if win_only || alt_tab || desks || overview || on && (g.win_key || g.media_keys || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2381,13 +2412,19 @@ impl App {
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
         let (on_bar, in_switcher) = wins::all_desktops();
-        let all = self.lister.list(on_bar || in_switcher);
+        let spread = self.st.overview.is_some();
+        let mut all = self.lister.list(on_bar || in_switcher || spread);
+        // What only the overview wants to know of is nothing to the bar.
+        let mut hidden = vec![];
+        if spread && !on_bar && !in_switcher {
+            (hidden, all) = all.into_iter().partition(|(w, _)| wins::elsewhere(w.hwnd));
+        }
         let st = &mut self.st;
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let shared = shared(&st.apps);
         let pins = st.pins().to_vec();
         let mut owner = HashMap::new();
-        for (w, _) in &all {
+        for (w, _) in all.iter().chain(&hidden) {
             let was = st.owner.get(&w.hwnd).map_or("", |o| o);
             let own = smooth_core::tasks::own_shortcut(&w.aumid, &st.shortcuts, &apps).map(str::to_string);
             // The profiles of a browser stay apart, as soon as they say what they are.
@@ -2416,7 +2453,10 @@ impl App {
                 jobs::describe(&self.link, id.clone());
             }
         }
-        let list: Vec<wins::Win> = all.into_iter().filter(|(w, aside)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show)).map(|w| w.0).collect();
+        let shown = |(w, aside): &(wins::Win, _)| smooth_core::tasks::shown(&owner[&w.hwnd], *aside, &st.cfg.bar.always_show);
+        // Those in sight first, which is in front.
+        let everywhere: Vec<(wins::Win, String)> = all.iter().chain(&hidden).filter(|w| spread && shown(w)).map(|(w, _)| (w.clone(), owner[&w.hwnd].clone())).collect();
+        let list: Vec<wins::Win> = all.into_iter().filter(shown).map(|w| w.0).collect();
         // From here on the others do not exist.
         owner.retain(|h, _| list.iter().any(|w| w.hwnd == *h));
         st.away = list.iter().map(|w| w.hwnd).filter(|h| !on_bar && wins::elsewhere(*h)).collect();
@@ -2454,7 +2494,15 @@ impl App {
         // Older windows are at the back.
         let new: Vec<isize> = list.iter().rev().map(|w| w.hwnd).filter(|h| !st.opened.contains(h)).collect();
         st.opened.extend(new);
+        // One more or less may be the last one of a desktop.
+        let others = list.len() != st.wins.len() || list.iter().any(|w| !st.wins.iter().any(|x| x.hwnd == w.hwnd));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if others {
+            self.after(Tick::Sweep, SWEEP);
+        }
+        if spread {
+            self.spread(everywhere);
+        }
         self.recent.retain(|h| wins::exists(*h));
         for h in self.switch_all.clone() {
             if !self.st.wins.iter().any(|w| w.hwnd == h) {
@@ -2579,7 +2627,7 @@ impl App {
         let want = &self.st.cfg.spaces;
         // Windows slides all screens at once. With several of them, a video on one would take away what is on the others.
         let on = want.apart != Apart::Off && !self.run.hands_off && self.st.displays.len() <= 1;
-        let wanted = on || self.reorders();
+        let wanted = on || self.reorders() || self.overviews();
         if self.to.spaces.is_none() {
             if !wanted && !std::mem::take(&mut self.left_apart) {
                 return;
@@ -2615,12 +2663,24 @@ impl App {
             self.to.spaces = None;
         }
     }
+    /// Not while the overview shows the desktops: none of them is to vanish under the pointer.
+    fn sweep(&mut self) {
+        if self.st.overview.is_none() {
+            self.at_spaces(os::spaces::Cmd::Sweep);
+        }
+    }
     fn moved_apart(&mut self, s: os::spaces::Said) {
         use os::spaces::Said;
         // The window that was moved is still the one in use.
         let mut front = None;
         match s {
-            Said::Found(kept) => self.apart.found(kept),
+            Said::Found(kept) => {
+                self.apart.found(kept);
+                self.after(Tick::Sweep, SWEEP);
+            }
+            Said::Brought(h, pid, done) => self.moved_over(h, pid, done),
+            Said::Moved(all) if all.is_empty() => return,
+            Said::Moved(all) => all.into_iter().for_each(|(h, pid)| self.apart.parted(h, pid)),
             Said::Entered(s) => {
                 front = Some(s.window);
                 self.apart.entered(s);
@@ -2631,6 +2691,15 @@ impl App {
                 self.apart.left(h);
             }
             Said::Placed(true) => return,
+            Said::Where(all) => return self.homes_told(all),
+            Said::Shown(done, window) => return self.went(done, window),
+            Said::Added(done) => return self.added(done),
+            Said::Closed(desk, done, own) => {
+                if let Some((h, pid)) = own {
+                    self.apart.parted(h, pid);
+                }
+                self.closed(&desk, done);
+            }
             Said::Placed(false) => {
                 // Read them again: the bar may show an order that they never got.
                 self.to.desks = None;
@@ -2775,7 +2844,7 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
-        if matches!(self.grab, crate::input::Grab::Start { .. }) {
+        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. }) {
             win::capture(None);
             self.let_go();
         }
@@ -2854,6 +2923,7 @@ impl App {
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
         self.shown.panel = Some(Panel { what, monitor, from });
+        self.end_overview();
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
@@ -2895,6 +2965,7 @@ impl App {
                     jobs::recent(&self.link);
                 }
             }
+            What::Overview => self.begin_overview(),
             What::Clips => self.open_clips(),
             What::Home | What::Calendar => {
                 // Without the music card there would be no button to leave them.
@@ -2954,7 +3025,7 @@ impl App {
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
         self.end_peek();
-        if matches!(self.grab, crate::input::Grab::Start { .. }) {
+        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. }) {
             win::capture(None);
             self.let_go();
         }
@@ -2983,6 +3054,10 @@ impl App {
         self.dirty |= topic::VIEW;
         self.later(Tick::Trim, 5000);
         if back {
+            if p.what == What::Overview {
+                // The window from before may be on another desktop now.
+                self.before = self.front_here();
+            }
             self.hand_back();
         }
         self.before = 0;
@@ -2991,6 +3066,7 @@ impl App {
     /// While the switcher is open a click anywhere is about it, on every screen. It has no focus to lose that would tell of
     /// a click beside it.
     fn cover(&mut self) {
+        self.end_overview();
         let on = self.panel() == Some(&What::Switcher);
         for s in &mut self.screens {
             s.cover(&self.st, on);
@@ -3635,6 +3711,9 @@ impl App {
             self.reserve();
             self.take_keys();
             self.set_apart();
+            if was.spaces.overview != now.spaces.overview {
+                self.wallpaper();
+            }
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
@@ -3821,6 +3900,7 @@ impl App {
         keys::stop();
         tray::stop();
         smooth_platform::indicator::stop();
+        smooth_platform::calm::resume();
         self.tray_hover.end();
         self.screens.clear();
         if !self.run.trial {

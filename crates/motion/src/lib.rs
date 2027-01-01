@@ -107,6 +107,36 @@ impl Animated {
         let far = |i: &u32| (self.spring.sample(self.from, self.velocity, self.target, gone + *i as f32 * STEP).0 - self.target).abs() > eps;
         (0..=steps).rev().find(far).map_or(Duration::ZERO, |i| Duration::from_secs_f32((i + 1) as f32 * STEP))
     }
+    /// The way from here to the target in pieces, for those who can only be told polynomials: when each begins, in seconds
+    /// from now, and its four factors. And when it is there.
+    pub fn pieces(&self, now: Instant) -> (Vec<(f32, [f32; 4])>, f32) {
+        if self.settled(now) {
+            return (vec![], 0.0);
+        }
+        const STEP: f32 = 1.0 / 60.0;
+        let left = self.spring.settle(0.0005) - now.saturating_duration_since(self.start).as_secs_f32();
+        let at = |i: usize| self.at(now + Duration::from_secs_f32(i as f32 * STEP));
+        let n = (left / STEP).ceil().max(1.0) as usize;
+        let piece = |i: usize| {
+            let ((x, v), (y, w)) = (at(i), at(i + 1));
+            let way = (y - x) / STEP;
+            (i as f32 * STEP, [x, v, (3.0 * way - 2.0 * v - w) / STEP, (v + w - 2.0 * way) / (STEP * STEP)])
+        };
+        ((0..n).map(piece).collect(), n as f32 * STEP)
+    }
+    /// Head for `target`, but only after `wait`: until then it goes on as before. Returns the whole way in pieces, as above.
+    pub fn go_after(&mut self, now: Instant, wait: Duration, target: f32, spring: Option<Spring>) -> (Vec<(f32, [f32; 4])>, f32) {
+        let (then, w) = (now + wait, wait.as_secs_f32());
+        let ((x, v), (y, u)) = (self.at(now), self.at(then));
+        self.go(then, target, spring);
+        let (next, end) = self.pieces(then);
+        if next.is_empty() || w <= 0.0 {
+            return (next, end);
+        }
+        let way = (y - x) / w;
+        let first = (0.0, [x, v, (3.0 * way - 2.0 * v - u) / w, (v + u - 2.0 * way) / (w * w)]);
+        (std::iter::once(first).chain(next.into_iter().map(|(t, k)| (t + w, k))).collect(), end + w)
+    }
     pub fn settled(&self, now: Instant) -> bool {
         self.instant || now.saturating_duration_since(self.start).as_secs_f32() > self.spring.settle(0.0005)
     }
@@ -178,6 +208,10 @@ impl Motion {
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
         self.spring(19.0, 1.0)
+    }
+    /// A whole screen of things giving way to the next one. So much at once must not swing.
+    pub fn page(&self) -> Option<Spring> {
+        self.spring(17.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
@@ -306,6 +340,46 @@ mod tests {
         }
     }
     #[test]
+    fn in_pieces_it_is_the_same_way() {
+        let t0 = Instant::now();
+        let mut a = Animated::new(0.0);
+        assert_eq!(a.pieces(t0), (vec![], 0.0));
+        a.go(t0, 1700.0, Some(Spring::new(15.0, 0.78)));
+        // Turned around on the way.
+        let t1 = t0 + Duration::from_millis(120);
+        a.go(t1, -300.0, Some(Spring::new(15.0, 0.78)));
+        let (all, end) = a.pieces(t1);
+        for ms in 0..(end * 1000.0) as u64 {
+            let t = ms as f32 / 1000.0;
+            let (from, k) = all.iter().rev().find(|p| p.0 <= t).unwrap();
+            let u = t - from;
+            let x = k[0] + u * (k[1] + u * (k[2] + u * k[3]));
+            let real = a.value(t1 + Duration::from_millis(ms));
+            assert!((x - real).abs() < 1.5, "{ms}: {x} instead of {real}");
+        }
+        assert!((a.value(t1 + Duration::from_secs_f32(end)) + 300.0).abs() < 1.0);
+    }
+    #[test]
+    fn it_can_start_later() {
+        let (t0, wait, on) = (Instant::now(), Duration::from_millis(24), Some(Spring::new(15.0, 0.78)));
+        let value = |all: &[(f32, [f32; 4])], t: f32| {
+            let (from, k) = all.iter().rev().find(|p| p.0 <= t).unwrap();
+            let u = t - from;
+            k[0] + u * (k[1] + u * (k[2] + u * k[3]))
+        };
+        let mut a = Animated::new(10.0);
+        let (all, _) = a.go_after(t0, wait, 900.0, on);
+        assert_eq!((value(&all, 0.0), value(&all, 0.023)), (10.0, 10.0));
+        // Turned around on the way it goes on for as long.
+        let (t1, before) = (t0 + Duration::from_millis(120), a);
+        let (all, end) = a.go_after(t1, wait, -300.0, on);
+        for ms in 0..(end * 1000.0) as u64 {
+            let real = if ms < 24 { before } else { a }.value(t1 + Duration::from_millis(ms));
+            assert!((value(&all, ms as f32 / 1000.0) - real).abs() < 1.5, "{ms}");
+        }
+        assert_eq!(a.go_after(t1, wait, 5.0, None), (vec![], 0.0));
+    }
+    #[test]
     fn velocity_is_the_derivative() {
         for z in [0.5, 0.8, 1.0, 1.6] {
             let s = Spring::new(12.0, z);
@@ -346,6 +420,13 @@ mod tests {
         assert!(m.emerge(1.0).unwrap().overshoot() > m.emerge(0.0).unwrap().overshoot());
     }
 
+    #[test]
+    fn a_page_does_not_swing_and_does_not_keep_anybody_waiting() {
+        let page = Motion::default().page().unwrap();
+        assert_eq!(page.overshoot(), 0.0);
+        assert!(page.settle(0.01) < 0.4);
+        assert!(Motion { reduced: true, ..Default::default() }.page().is_none());
+    }
     #[test]
     fn calm_never_overshoots() {
         let m = Motion { style: Style::Calm, ..Default::default() };

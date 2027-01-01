@@ -296,19 +296,15 @@ pub fn contrast() -> Option<Contrast> {
     }
 }
 pub fn system_look() -> SystemLook {
-    unsafe {
-        let mut anim = BOOL(1);
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
-        let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
-        SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency") != Some(0),
-            animations: anim.as_bool(),
-            h24,
-            language: smooth_core::i18n::detect(&ui_language()),
-            // Kept as 0xaabbggrr.
-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
-        }
+    let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
+    SystemLook {
+        dark: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "SystemUsesLightTheme") != Some(1),
+        transparency: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency") != Some(0),
+        animations: crate::calm::wanted(),
+        h24,
+        language: smooth_core::i18n::detect(&ui_language()),
+        // Kept as 0xaabbggrr.
+        accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
     }
 }
 

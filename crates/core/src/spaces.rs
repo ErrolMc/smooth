@@ -15,6 +15,58 @@ pub struct Space {
     #[serde(default)]
     pub name: String,
 }
+impl Space {
+    /// Its window needs it no more: that one is gone, or somewhere else. The desktop may still be there.
+    pub fn empty(&self) -> Space {
+        Space { window: 0, pid: 0, ..self.clone() }
+    }
+    /// Is it still one for a window?
+    pub fn taken(&self) -> bool {
+        self.window != 0
+    }
+}
+
+/// What there is to know of a desktop that was made for a window which needs it no more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rest {
+    /// Whether Explorer knows it, and whether the registry does.
+    pub there: bool,
+    pub written: bool,
+    /// Somebody has given it a name.
+    pub renamed: bool,
+    /// There are windows on it.
+    pub used: bool,
+    /// Somebody is looking at it.
+    pub shown: bool,
+    /// There is another one that was not made for a window.
+    pub spare: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// Nobody needs it. Away with it.
+    Remove,
+    /// Not now, maybe later.
+    Wait,
+    /// It is gone, or it belongs to somebody else now.
+    Forget,
+}
+impl Rest {
+    pub fn fate(self) -> Fate {
+        match self {
+            // Right after signing in Explorer does not know yet what it will have read from the registry a moment later.
+            Rest { there: false, written, .. } => {
+                if written {
+                    Fate::Wait
+                } else {
+                    Fate::Forget
+                }
+            }
+            Rest { renamed: true, .. } => Fate::Forget,
+            Rest { used: false, shown: false, spare: true, .. } => Fate::Remove,
+            _ => Fate::Wait,
+        }
+    }
+}
 
 /// What there is to see of a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +74,7 @@ pub enum Seen {
     /// It fills its screen.
     Large,
     Small,
-    /// On a desktop that is not shown, where nobody can tell.
+    /// On a desktop that is not shown, where nobody can tell, or hidden for a look at what is behind all windows.
     Away,
     Gone,
 }
@@ -48,6 +100,10 @@ pub struct Watch {
     since: Vec<(isize, Instant)>,
 }
 impl Watch {
+    /// The windows that have one.
+    pub fn kept(&self) -> &[Space] {
+        &self.kept
+    }
     /// Nothing is left to be brought back.
     pub fn done(&self) -> bool {
         self.ready && self.kept.is_empty() && self.busy.is_empty()
@@ -105,6 +161,11 @@ impl Watch {
             self.refused.push((window, pid));
         }
     }
+    /// Somebody has closed the desktop of this window. It gets no other one before it has been small.
+    pub fn parted(&mut self, window: isize, pid: u32) {
+        self.left(window);
+        self.refused.push((window, pid));
+    }
     pub fn left(&mut self, window: isize) {
         self.busy.retain(|h| *h != window);
         self.kept.retain(|k| k.window != window);
@@ -121,6 +182,16 @@ pub fn shifted(from: usize, count: usize, steps: &[isize]) -> usize {
 pub fn way_back<T: PartialEq>(all: &[T], at: usize, home: &T, own: &[T]) -> Option<usize> {
     let ordinary = |n: &usize| *n != at && all.get(*n).is_some_and(|d| !own.contains(d));
     all.iter().position(|d| d == home).or_else(|| (0..at).rev().find(ordinary)).or_else(|| (at..all.len()).find(ordinary))
+}
+
+/// Where the windows go when the desktop at `at` is closed: if it was made for a window, to where that one came from, or else to
+/// the nearest one that was not made for another window, and only if there is none, to one that was. Nothing if it is the last.
+pub fn heir<T: PartialEq>(all: &[T], at: usize, home: Option<&T>, own: &[T]) -> Option<usize> {
+    let desk = all.get(at)?;
+    let ordinary = |n: &usize| *n != at && !own.contains(&all[*n]);
+    let came_from = home.filter(|h| *h != desk).and_then(|h| all.iter().position(|d| d == h));
+    let beside = || at.checked_sub(1).or(Some(at + 1)).filter(|n| *n < all.len());
+    came_from.or_else(|| (0..at).rev().find(ordinary)).or_else(|| (at + 1..all.len()).find(ordinary)).or_else(beside)
 }
 
 #[cfg(test)]
@@ -174,6 +245,30 @@ mod tests {
         assert_eq!(back(&[11, 10, 12], 1, 9), None);
         assert_eq!(back(&[10], 0, 9), None);
         assert_eq!(back(&[], 0, 9), None);
+    }
+    #[test]
+    fn a_closed_desktop_leaves_its_windows_to_an_ordinary_one() {
+        // Those from 10 on were made for a window.
+        let to = |all: &[i32], at: usize, home: Option<i32>| heir(all, at, home.as_ref(), &[10, 11, 12]).map(|n| all[n]);
+        assert_eq!(to(&[1, 2, 3], 1, None), Some(1), "to the left, as Windows does it");
+        assert_eq!(to(&[1, 2, 3], 0, None), Some(2));
+        assert_eq!(to(&[1, 10, 2], 2, None), Some(1), "past the one of a window");
+        assert_eq!(to(&[1, 2, 10, 3], 2, Some(3)), Some(3), "where it came from");
+        assert_eq!(to(&[1, 2, 10, 3], 2, Some(9)), Some(2), "that one is gone");
+        assert_eq!(to(&[10, 2, 11], 1, None), Some(10), "there is no other one");
+        assert_eq!(to(&[2, 11], 0, None), Some(11));
+        assert_eq!((to(&[1], 0, None), to(&[1], 5, None), to(&[], 0, None)), (None, None, None));
+    }
+    #[test]
+    fn a_window_whose_desktop_was_closed_gets_no_other_one_at_once() {
+        let (mut w, t) = (inside(), Instant::now());
+        w.parted(10, 1);
+        assert!(w.done());
+        for n in 0..4 {
+            assert_eq!(w.look(t + DWELL * 2 * n, true, Some(A), |_, _| Seen::Large), (vec![], None));
+        }
+        w.look(t + ms(9000), true, None, |_, _| Seen::Small);
+        assert_eq!(w.look(t + ms(9100), true, Some(A), |_, _| Seen::Large).1, Some(DWELL), "but once it has been small");
     }
     #[test]
     fn enters_once_it_has_stayed_large() {
@@ -267,5 +362,18 @@ mod tests {
         let mut w = inside();
         let seen = |_, pid| if pid == 1 { Seen::Gone } else { Seen::Large };
         assert_eq!(w.look(Instant::now(), true, Some((10, 7)), seen).0, [Do::Leave(space(A))]);
+    }
+
+    #[test]
+    fn a_desktop_nobody_needs_goes_as_soon_as_it_can() {
+        let empty = Rest { there: true, written: true, spare: true, ..Default::default() };
+        assert_eq!(empty.fate(), Fate::Remove);
+        assert_eq!(Rest { used: true, ..empty }.fate(), Fate::Wait, "another window was left on it");
+        assert_eq!(Rest { shown: true, ..empty }.fate(), Fate::Wait, "nobody is sent away from where they are");
+        assert_eq!(Rest { spare: false, ..empty }.fate(), Fate::Wait, "one has to be there for all the others");
+        assert_eq!(Rest { renamed: true, ..empty }.fate(), Fate::Forget, "somebody has made it their own");
+        // After signing in the registry knows more than Explorer. Whoever believed that one left all of them behind for good.
+        assert_eq!(Rest { there: false, ..empty }.fate(), Fate::Wait);
+        assert_eq!(Rest { there: false, written: false, ..empty }.fate(), Fate::Forget);
     }
 }

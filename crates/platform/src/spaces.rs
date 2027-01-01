@@ -4,7 +4,7 @@
 use crate::util::hwnd;
 use crate::{util, wins, Post};
 use smooth_core::layout::move_item;
-use smooth_core::spaces::{shifted, Seen, Space};
+use smooth_core::spaces::{shifted, Fate, Rest, Seen, Space};
 use smooth_core::store;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -18,9 +18,10 @@ use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 
 /// The builds on which the interfaces below were compared with others who use them, and tried out without harm.
 /// 26320 runs the shell of 26100.10270, whose own symbols name every method below in this order. MScholtes/VirtualDesktop,
-/// Slion/VirtualDesktop and Ciantic/VirtualDesktopAccessor agree. Before another one is added, `there_and_back` and
-/// `one_after_the_other` have to go well there.
-const BUILDS: [u32; 1] = [26320];
+/// Slion/VirtualDesktop and Ciantic/VirtualDesktopAccessor agree. 26300 runs the shell of 26100.10248, where the same code is in
+/// the same places behind the same ids. Before another one is added, `there_and_back` and `one_after_the_other` have to go well
+/// there.
+const BUILDS: [u32; 2] = [26300, 26320];
 
 /// Whether anything here may be called on this build of Windows.
 pub fn known(build: u32) -> bool {
@@ -255,6 +256,22 @@ pub enum Cmd {
     Shift(isize),
     /// Give a desktop its place, by its name in the registry.
     Place(String, usize),
+    /// Go to a desktop, and there to this window, if it is not 0.
+    Show(String, isize),
+    /// Make one at the right end.
+    Add,
+    /// Close the first one. Its windows go to the second one.
+    Close(String, String),
+    /// Put a window on this desktop, or on a new one at the right end.
+    Bring {
+        window: isize,
+        pid: u32,
+        to: Option<String>,
+    },
+    /// Windows or desktops have changed: is there a desktop that nobody needs any more?
+    Sweep,
+    /// On which desktops are these windows?
+    Where(Vec<isize>),
 }
 #[derive(Clone, Debug)]
 pub enum Said {
@@ -267,10 +284,26 @@ pub enum Said {
     Left(isize, bool),
     /// Whether a desktop could be put somewhere else.
     Placed(bool),
+    /// Whether it is shown now, or about to be, and the window to go to.
+    Shown(bool, isize),
+    Added(bool),
+    /// Which one was to be closed, whether it was, and the window it was made for, with its process.
+    Closed(String, bool, Option<(isize, u32)>),
+    /// A window that was to be put on another desktop, its process, and whether it is there.
+    Brought(isize, u32, bool),
+    /// These windows were put on another desktop by hand, and theirs is not theirs any more.
+    Moved(Vec<(isize, u32)>),
+    /// As the registry has it. One that is on all desktops gets the name of none of them.
+    Where(Vec<(isize, String)>),
 }
 
 /// How long the picture slides from one desktop to the next. The one that was left is not taken away under it.
 const SLIDE: Duration = Duration::from_millis(600);
+
+/// How long Explorer needs to see that another window has the keyboard, and how long it may take to go to a desktop because of
+/// that. 10 and 20 ms were enough whenever it was measured.
+const NOTICED: Duration = Duration::from_millis(30);
+const ARRIVED: Duration = Duration::from_millis(60);
 
 /// Does what it is told, one after the other, as long as somebody can tell it something. `file` is where it writes down what has
 /// to be put right if this program ends in between. Nothing on a build that is not known.
@@ -283,7 +316,7 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
         let Some(spaces) = Spaces::new() else { return };
         let mut k = Keeper { spaces, kept: store::load(&file), file };
         k.tidy();
-        post(Said::Found(k.kept.clone()));
+        post(Said::Found(k.kept.iter().filter(|s| s.taken()).cloned().collect()));
         let mut next: Option<Cmd> = None;
         while let Some(cmd) = next.take().or_else(|| rx.recv().ok()) {
             post(match cmd {
@@ -303,6 +336,15 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
                     Said::Placed(k.spaces.shift(&steps).is_ok())
                 }
                 Cmd::Place(id, at) => Said::Placed(k.spaces.place(guid(&id), at).is_ok()),
+                Cmd::Show(id, window) => Said::Shown(k.spaces.show(guid(&id)).is_ok(), window),
+                Cmd::Add => Said::Added(k.spaces.add().is_ok()),
+                Cmd::Close(id, to) => {
+                    let done = k.close(guid(&id), guid(&to));
+                    Said::Closed(id, done.is_ok(), done.ok().flatten().filter(Space::taken).map(|s| (s.window, s.pid)))
+                }
+                Cmd::Bring { window, pid, to } => Said::Brought(window, pid, k.bring(window, pid, to.map(|d| guid(&d))).is_ok()),
+                Cmd::Sweep => Said::Moved(k.sweep()),
+                Cmd::Where(all) => Said::Where(desks_of(&all)),
                 Cmd::Enter { window, pid, zoomed, name } => k.enter(window, pid, zoomed, &name).map_or_else(|again| Said::Stayed(window, pid, again), Said::Entered),
                 Cmd::Leave(s) => Said::Left(s.window, k.leave(&s)),
             });
@@ -311,6 +353,10 @@ pub fn start(file: PathBuf, post: Post<Said>) -> Option<Sender<Cmd>> {
     Some(tx)
 }
 
+fn desks_of(all: &[isize]) -> Vec<(isize, String)> {
+    let Ok(m) = (unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }) else { return vec![] };
+    all.iter().filter_map(|h| Some((*h, format!("{{{:?}}}", unsafe { m.GetWindowDesktopId(hwnd(*h)) }.ok()?)))).collect()
+}
 fn hex(id: GUID) -> String {
     format!("{:032x}", id.to_u128())
 }
@@ -321,6 +367,7 @@ fn guid(s: &str) -> GUID {
 
 struct Keeper {
     spaces: Spaces,
+    /// Also those whose window is gone, as long as their desktop is there.
     kept: Vec<Space>,
     file: PathBuf,
 }
@@ -351,6 +398,10 @@ impl Keeper {
 
     fn called(desk: GUID) -> String {
         crate::desks::called(&format!("{{{desk:?}}}"))
+    }
+    /// The desktops that belong to a window.
+    fn own(&self) -> Vec<GUID> {
+        self.kept.iter().filter(|k| k.taken()).map(|k| guid(&k.made)).collect()
     }
     /// Call the desktop of a window like its app. It works as well without.
     fn name(&mut self, s: &mut Space, name: &str) {
@@ -384,24 +435,94 @@ impl Keeper {
         self.save();
         let placed = self.spaces.place(made, shown + 1).is_ok();
         let again = placed && !still();
-        if placed && !again && self.spaces.take(window, made).is_ok() && self.spaces.show(made).is_ok() {
+        if placed && !again && self.go_along(window, made).is_ok() {
             return Ok(space);
         }
         self.leave(&space);
         Err(again)
     }
-    /// Take a window back to where it came from, and its desktop away. Whether the window can be seen now.
+    /// Put a window on a desktop and go there with it.
+    fn go_along(&mut self, window: isize, to: GUID) -> Result<()> {
+        // A maximised one has just come up and looks the same there, so a slide would only bring it a second time. Windows goes
+        // to another desktop at once for a window that gets the keyboard, but not for one that has it already. What is full
+        // screen may leave that if the keyboard is taken from it, so that one slides.
+        if wins::fullscreen(window).is_none() {
+            for _ in 0..2 {
+                wins::front(wins::desktop());
+                std::thread::sleep(NOTICED);
+                self.spaces.take(window, to)?;
+                wins::front(window);
+                let since = Instant::now();
+                while since.elapsed() < ARRIVED {
+                    if self.spaces.all().is_ok_and(|(all, shown)| all.get(shown) == Some(&to)) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        self.spaces.take(window, to)?;
+        self.spaces.show(to)
+    }
+    /// Take a window back to where it came from, and its desktop away as soon as nothing else is on it. Whether the window can be
+    /// seen now.
     fn leave(&mut self, s: &Space) -> bool {
         // While Explorer is away nothing can be done, and the next start has to know of it.
         let Ok((all, shown)) = self.spaces.all() else { return false };
         let back = self.back(s, &all, shown).unwrap_or(false);
-        // If it is still there, something else is on it now. Somebody may have called it something else, and that stays.
-        let made = guid(&s.made);
-        if !s.name.is_empty() && Self::called(made) == s.name {
-            let _ = self.spaces.call(made, "");
-        }
-        self.forget(s);
+        // The desktop may have to stay a while: something else is on it, or Explorer is not ready for this.
+        self.kept.retain(|k| k.made != s.made);
+        self.kept.push(s.empty());
+        self.settle();
         back
+    }
+    /// Take away what is there for nobody, as far as that can be done now. The others wait for the next time.
+    fn settle(&mut self) {
+        if let Ok((mut all, shown)) = self.spaces.all() {
+            let shown = all.get(shown).copied();
+            for s in self.kept.clone().iter().filter(|s| !s.taken()) {
+                let (made, own) = (guid(&s.made), self.own());
+                let (there, name) = (all.contains(&made), Self::called(made));
+                let rest = Rest {
+                    there,
+                    written: there || crate::desks::written(&format!("{{{made:?}}}")),
+                    renamed: !name.is_empty() && name != s.name,
+                    used: there && Self::in_use(made),
+                    shown: shown == Some(made),
+                    spare: all.iter().any(|d| *d != made && !own.contains(d)),
+                };
+                let to = || smooth_core::spaces::way_back(&all, all.iter().position(|d| *d == made)?, &guid(&s.home), &own).and_then(|n| all.get(n).copied());
+                let done = match rest.fate() {
+                    Fate::Forget => true,
+                    Fate::Remove => to().is_some_and(|to| self.spaces.remove(made, to).is_ok()),
+                    Fate::Wait => false,
+                };
+                if done {
+                    all.retain(|d| *d != made);
+                    self.kept.retain(|k| k != s);
+                } else if there && !s.name.is_empty() && self.spaces.call(made, "").is_ok() {
+                    // It is one like the others until then.
+                    self.kept.iter_mut().filter(|k| *k == s).for_each(|k| k.name.clear());
+                }
+            }
+        }
+        self.save();
+    }
+    /// The windows that somebody has taken from their desktop by hand. What is left of it goes, and so does what had to wait.
+    fn sweep(&mut self) -> Vec<(isize, u32)> {
+        let mut moved = vec![];
+        for s in self.kept.iter_mut().filter(|s| s.taken()) {
+            let made = guid(&s.made);
+            // Nobody tells where it is while Explorer is away. One that is gone is brought to an end by whoever watches it.
+            if Self::alive(s) && Self::desk_of(s.window).is_some_and(|d| d != made && d != GUID::zeroed()) {
+                moved.push((s.window, s.pid));
+                *s = s.empty();
+            }
+        }
+        if self.kept.iter().any(|s| !s.taken()) {
+            self.settle();
+        }
+        moved
     }
     fn back(&mut self, s: &Space, all: &[GUID], shown: usize) -> Option<bool> {
         let (home, made) = (guid(&s.home), guid(&s.made));
@@ -409,7 +530,7 @@ impl Keeper {
         let at = all.iter().position(|d| *d == made)?;
         // It may have been put somewhere else by hand, and then it stays there.
         let ours = Self::alive(s) && Self::desk_of(s.window) == Some(made);
-        let own: Vec<_> = self.kept.iter().map(|k| guid(&k.made)).collect();
+        let own = self.own();
         let to = match smooth_core::spaces::way_back(all, at, &home, &own) {
             Some(n) => *all.get(n)?,
             // Every other one belongs to another window: then this one is an ordinary desktop from now on.
@@ -424,26 +545,59 @@ impl Keeper {
         if looking && self.spaces.show(to).is_ok() {
             std::thread::sleep(SLIDE);
         }
-        // Whatever else was put there may stay there.
-        if !used && !Self::in_use(made) {
-            let _ = self.spaces.remove(made, to);
-        }
         Some(ours && looking)
+    }
+    /// Somebody puts a window on another desktop. If it had one of its own, that is not needed any more.
+    fn bring(&mut self, window: isize, pid: u32, to: Option<GUID>) -> Result<()> {
+        if !wins::exists(window) || wins::pid(hwnd(window)) != pid {
+            return Err(TYPE_E_ELEMENTNOTFOUND.into());
+        }
+        let desk = to.map_or_else(|| self.spaces.add(), Ok)?;
+        if let Err(e) = self.spaces.take(window, desk) {
+            if let (None, Ok((all, shown))) = (to, self.spaces.all()) {
+                if let Some(back) = all.get(shown) {
+                    let _ = self.spaces.remove(desk, *back);
+                }
+            }
+            return Err(e);
+        }
+        // Explorer may need a moment until it says so itself.
+        let since = Instant::now();
+        while Self::desk_of(window) != Some(desk) && since.elapsed() < QUIET {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for s in self.kept.iter_mut().filter(|s| s.window == window && guid(&s.made) != desk) {
+            *s = s.empty();
+        }
+        if self.kept.iter().any(|s| !s.taken()) {
+            self.settle();
+        }
+        Ok(())
+    }
+    /// Somebody wants a desktop gone, whatever is on it. Which window it was made for, if it was.
+    fn close(&mut self, desk: GUID, to: GUID) -> Result<Option<Space>> {
+        // With itself to go to it might take its windows along.
+        if desk == to {
+            return Err(E_UNEXPECTED.into());
+        }
+        self.spaces.remove(desk, to)?;
+        let own = self.kept.iter().find(|k| guid(&k.made) == desk).cloned();
+        if let Some(s) = &own {
+            self.forget(s);
+        }
+        Ok(own)
     }
     /// This program was not there for a while.
     fn tidy(&mut self) {
         let Ok((all, _)) = self.spaces.all() else { return };
-        for s in self.kept.clone() {
-            let there = all.contains(&guid(&s.made));
-            if !there {
-                self.forget(&s);
-            } else if !Self::alive(&s) || Self::desk_of(s.window) != Some(guid(&s.made)) {
-                self.leave(&s);
+        for s in self.kept.clone().iter().filter(|s| s.taken()) {
+            if !all.contains(&guid(&s.made)) || !Self::alive(s) || Self::desk_of(s.window) != Some(guid(&s.made)) {
+                self.leave(s);
             }
         }
         // Those from before there were names. The bar does not know these windows yet, but their programs say what they are.
         let mut kept = std::mem::take(&mut self.kept);
-        for s in kept.iter_mut().filter(|s| s.name.is_empty()) {
+        for s in kept.iter_mut().filter(|s| s.taken() && s.name.is_empty()) {
             // This one only has the windows of others.
             let exe = util::process_path(s.pid).filter(|e| !e.to_lowercase().ends_with(r"\applicationframehost.exe"));
             if let Some(exe) = exe {
@@ -451,7 +605,7 @@ impl Keeper {
             }
         }
         self.kept = kept;
-        self.save();
+        self.settle();
     }
 }
 
@@ -622,6 +776,103 @@ mod tests {
         assert_eq!((s.all().unwrap(), Keeper::desk_of(h)), ((before, from), Some(home)), "all as before");
         assert!(!k.file.exists());
     }
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn a_closed_desktop_hands_its_windows_on() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let mut k = Keeper { spaces: anyway(), kept: vec![], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        // Once from afar and once while it is shown, and the second one was made for the window.
+        for here in [false, true] {
+            let made = s.add().unwrap();
+            tidy.1.push(made);
+            s.take(h, made).unwrap();
+            until("it is there", || Keeper::desk_of(h) == Some(made));
+            let space = Space { window: h, pid: tidy.0.id(), home: hex(home), made: hex(made), name: String::new() };
+            if here {
+                k.kept.push(space.clone());
+                s.show(made).unwrap();
+                std::thread::sleep(SLIDE * 2);
+            }
+            assert!(k.close(made, made).is_err() && s.all().unwrap().0.contains(&made), "it cannot be its own heir");
+            assert_eq!(k.close(made, home).unwrap(), here.then_some(space));
+            until("the window is back", || Keeper::desk_of(h) == Some(home));
+            assert_eq!(s.all().unwrap(), (before.clone(), from), "all as before");
+            tidy.1.clear();
+            assert!(wins::exists(h) && k.kept.is_empty() && !k.file.exists());
+            assert!(k.close(made, home).is_err(), "it is gone already");
+            std::thread::sleep(SLIDE);
+        }
+    }
+    /// What has to stay because of another window goes when that one does, and so does what somebody took a window from.
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn no_empty_desktop_is_left_behind() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let pid = tidy.0.id();
+        let mut k = Keeper { spaces: anyway(), kept: vec![], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        let mut own = |window, pid| {
+            let made = s.add().unwrap();
+            tidy.1.push(made);
+            s.take(h, made).unwrap();
+            until("it is there", || Keeper::desk_of(h) == Some(made));
+            (made, Space { window, pid, home: hex(home), made: hex(made), name: String::new() })
+        };
+        // The one it was made for is gone, but this one is on it.
+        let (made, space) = own(1, 1);
+        k.kept = vec![space.clone()];
+        k.leave(&space);
+        assert_eq!((k.spaces.all().unwrap().0.contains(&made), &k.kept), (true, &vec![space.empty()]));
+        assert!(k.file.exists(), "the next start has to know of it");
+        assert!(k.sweep().is_empty() && k.kept.len() == 1, "nothing has changed");
+        k.spaces.take(h, home).unwrap();
+        until("it is back", || Keeper::desk_of(h) == Some(home));
+        assert!(k.sweep().is_empty() && k.kept.is_empty() && !k.file.exists());
+        assert_eq!(k.spaces.all().unwrap(), (before.clone(), from), "all as before");
+        std::thread::sleep(QUIET);
+        // It is taken to another one by hand.
+        let (_, space) = own(h, pid);
+        k.kept = vec![space];
+        assert!(k.sweep().is_empty() && k.kept.len() == 1, "it is where it belongs");
+        k.spaces.take(h, home).unwrap();
+        until("it is somewhere else", || Keeper::desk_of(h) == Some(home));
+        assert_eq!(k.sweep(), [(h, pid)]);
+        assert!(k.kept.is_empty() && !k.file.exists());
+        tidy.1.clear();
+        assert_eq!(k.spaces.all().unwrap(), (before, from), "all as before");
+    }
+    #[test]
+    #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
+    fn a_window_is_brought_to_another_desktop() {
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let pid = tidy.0.id();
+        let mut k = Keeper { spaces: anyway(), kept: vec![], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        assert!(k.bring(h, pid + 1, None).is_err() && k.bring(0, pid, None).is_err(), "not that window");
+        assert!(k.bring(h, pid, Some(GUID::from_u128(1))).is_err(), "no such desktop");
+        assert_eq!(k.spaces.all().unwrap(), (before.clone(), from), "nothing has happened yet");
+        // To a new one, without anybody going there.
+        k.bring(h, pid, None).unwrap();
+        let (all, shown) = k.spaces.all().unwrap();
+        let new = *all.last().unwrap();
+        tidy.1.push(new);
+        assert_eq!((all.len(), shown, Keeper::desk_of(h)), (before.len() + 1, from, Some(new)));
+        // That one was made for it. It stays as long as the window does.
+        k.kept = vec![Space { window: h, pid, home: hex(home), made: hex(new), name: String::new() }];
+        k.bring(h, pid, Some(new)).unwrap();
+        assert!(k.kept.len() == 1 && k.kept[0].taken());
+        k.bring(h, pid, Some(home)).unwrap();
+        tidy.1.clear();
+        assert_eq!((Keeper::desk_of(h), k.spaces.all().unwrap()), (Some(home), (before, from)), "all as before");
+        assert!(k.kept.is_empty() && !k.file.exists());
+    }
     /// The desktop it came from is gone, and the one beside it was made for another window.
     #[test]
     #[ignore = "changes the real desktops, which can end Explorer if something is wrong"]
@@ -641,7 +892,9 @@ mod tests {
         s.show(ours).unwrap();
         std::thread::sleep(SLIDE * 2);
         let space = |window, made| Space { window, pid, home: gone.clone(), made: hex(made), name: String::new() };
-        let (a, b) = (space(0, theirs), space(h, ours));
+        // That one is there all the time, whoever it belongs to.
+        let desktop = wins::desktop();
+        let (a, b) = (Space { pid: wins::pid(hwnd(desktop)), ..space(desktop, theirs) }, space(h, ours));
         // Not the file of the real one.
         let mut k = Keeper { spaces: anyway(), kept: vec![a.clone(), b.clone()], file: std::env::temp_dir().join("smooth-no-spaces.json") };
         assert!(k.leave(&b), "it can be seen");

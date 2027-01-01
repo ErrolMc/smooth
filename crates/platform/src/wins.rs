@@ -126,6 +126,10 @@ pub fn seen_as(h: isize, process: u32, zoomed: bool) -> Seen {
     unsafe {
         if !exists(h) || pid(w) != process {
             Seen::Gone
+        } else if IsIconic(w).as_bool() && behind_desktop().contains(&h) {
+            // Not minimised by somebody, but hidden with all the others to show the desktop. The next time brings it back as it
+            // was. Windows lowers the desktop again as soon as anything else comes up.
+            Seen::Away
         } else if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() {
             Seen::Small
         } else if cloaked(w) {
@@ -550,6 +554,10 @@ pub fn close(h: isize) {
         let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
     }
 }
+/// Does it wait for an answer in another window of its own, such as whether to save?
+pub fn asks(h: isize) -> bool {
+    exists(h) && !unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd(h)) }.as_bool()
+}
 pub fn hung(h: isize) -> bool {
     unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
 }
@@ -615,7 +623,8 @@ fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT,
     !framed || exclusive()
 }
 
-/// Windows behind the desktop. There are none, until Win+D raises it over a game that does not let itself be minimised.
+/// Windows behind the desktop. There are none, until Win+D raises it: over those it has minimised, and over a game that does not
+/// let itself be minimised.
 pub fn behind_desktop() -> Vec<isize> {
     let below = |h: &HWND| unsafe { GetWindow(*h, GW_HWNDNEXT).ok() };
     let desktop = Some(unsafe { GetShellWindow() }).filter(|h| !h.is_invalid());
@@ -705,6 +714,32 @@ fn seen(w: HWND) -> Option<RECT> {
         }
     }
     Some(q)
+}
+/// Where a window is on the desktop: left, top, right, bottom. For one that is minimised, where it would come back to.
+pub fn place(h: isize) -> Option<(i32, i32, i32, i32)> {
+    let w = hwnd(h);
+    let r = if unsafe { IsIconic(w) }.as_bool() {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            GetWindowPlacement(w, &mut p).ok()?;
+            GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut i).ok().ok()?;
+        }
+        if p.flags.contains(WPF_RESTORETOMAXIMIZED) {
+            i.rcWork
+        } else {
+            // Counted from where windows may be.
+            let (q, x, y) = (p.rcNormalPosition, i.rcWork.left - i.rcMonitor.left, i.rcWork.top - i.rcMonitor.top);
+            RECT { left: q.left + x, top: q.top + y, right: q.right + x, bottom: q.bottom + y }
+        }
+    } else {
+        seen(w)?
+    };
+    (r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+}
+/// The desktop itself, which can have the keyboard when no window is there to take it.
+pub fn desktop() -> isize {
+    id(unsafe { GetShellWindow() })
 }
 fn covers(r: RECT, q: RECT) -> bool {
     r.left <= q.left && r.top <= q.top && r.right >= q.right && r.bottom >= q.bottom

@@ -106,6 +106,9 @@ impl App {
             self.close_menu();
         }
         let done = chosen && brings_nothing(&a);
+        if at.slot == Slot::Sheet && self.act_in_overview(&a) {
+            return;
+        }
         match a {
             Act::None | Act::Slide(_) => {}
             Act::Open(What::Menu(m)) => {
@@ -281,10 +284,13 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
+            Act::Desktop(n) if n == self.st.desks.shown && self.overviews() => self.open(What::Overview, Some(at.monitor), None),
             Act::Desktop(n) if n == self.st.desks.shown => self.at_desks(desks::task_view),
             Act::Desktop(n) => self.next_desk(n as isize - self.st.desks.shown as isize),
             Act::NewDesktop => self.at_desks(desks::add),
             Act::CloseDesktop => self.at_desks(desks::close),
+            // Only the overview has these.
+            Act::CloseDesk(_) => {}
             Act::TaskView => self.at_desks(desks::task_view),
             Act::EmptyRecycleBin => {
                 self.expect();

@@ -176,6 +176,37 @@ const WAS_LAYERED: isize = 2;
 /// Programs that change the keyboard layout stop working without a taskbar, and Explorer has nothing to show again.
 /// Waits for Explorer.
 fn clear(h: HWND) {
+    see_through(h);
+    if is_clear(h) {
+        cut(h, true);
+    }
+}
+/// Leave nothing of it to be drawn. When Windows slides from one virtual desktop to the next it draws the taskbar as if it were
+/// solid, but only the part that belongs to the window.
+fn cut(h: HWND, on: bool) {
+    unsafe {
+        if (region(h) == NULLREGION) == on {
+            return;
+        }
+        let nothing = on.then(|| CreateRectRgn(0, 0, 0, 0));
+        // From then on it belongs to Windows.
+        if SetWindowRgn(h, nothing, !on) == 0 {
+            if let Some(r) = nothing {
+                let _ = DeleteObject(r.into());
+            }
+        }
+    }
+}
+/// `RGN_ERROR` for a window that has never been cut.
+fn region(h: HWND) -> GDI_REGION_TYPE {
+    unsafe {
+        let r = CreateRectRgn(0, 0, 0, 0);
+        let is = GetWindowRgn(h, r);
+        let _ = DeleteObject(r.into());
+        is
+    }
+}
+fn see_through(h: HWND) {
     unsafe {
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
         let layered = style & WS_EX_LAYERED.0 as isize != 0;
@@ -230,6 +261,7 @@ fn solid(h: HWND) {
             return;
         }
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        cut(h, false);
         if was == WAS_PLAIN {
             SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
         }
@@ -448,6 +480,7 @@ impl Drop for Strip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smooth_core::spaces::Seen;
 
     #[test]
     #[ignore = "shows the real desktop twice, run with Smooth replacing the taskbar"]
@@ -469,7 +502,13 @@ mod tests {
                 assert!(toggle_desktop());
                 settle();
                 assert_eq!(IsIconic(h).as_bool(), minimized);
+                let seen = crate::wins::seen_as(h.0 as isize, std::process::id(), true);
+                assert_eq!(seen, if minimized { Seen::Away } else { Seen::Small });
             }
+            // Somebody who minimises it means it.
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            settle();
+            assert_eq!(crate::wins::seen_as(h.0 as isize, std::process::id(), true), Seen::Small);
             DestroyWindow(h).unwrap();
         }
     }
@@ -501,8 +540,10 @@ mod tests {
                 for _ in 0..2 {
                     clear(h);
                     assert_eq!(alpha(h), Some(0));
+                    assert_eq!(region(h), NULLREGION, "nothing of it for Windows to draw");
                 }
                 solid(h);
+                assert_eq!(region(h), RGN_ERROR, "all of it again");
                 assert_eq!(GetWindowLongPtrW(h, GWL_EXSTYLE), before);
                 assert!(alpha(h).is_none_or(|a| a == 255) && GetPropW(h, CLEAR).is_invalid());
                 DestroyWindow(h).unwrap();

@@ -13,6 +13,7 @@ use smooth_core::i18n::{self, tr};
 use smooth_core::ics::Event;
 use smooth_core::jumps::Group;
 use smooth_core::lyrics::{self, Line};
+use smooth_core::overview::Home;
 use smooth_core::release::{Release, Version};
 use smooth_core::start::{Folder, StartPins, Tile};
 use smooth_core::stash::{Sort, Stash};
@@ -26,6 +27,57 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What the overview of the virtual desktops shows.
+#[derive(Clone, Debug, Default)]
+pub struct Spaces {
+    pub look: smooth_core::overview::Overview,
+    /// Those of all desktops, front to back.
+    pub windows: Vec<Spread>,
+    /// The desktops that were made for an app, and for which.
+    pub apps: Vec<(String, String)>,
+    /// Whether anybody has said by now which window is where.
+    pub known: bool,
+    /// Windows slides all of it already, so nothing in it may slide as well.
+    pub still: bool,
+    /// Windows is on its way to the desktop that is looked at, and then to this window there, if it is not 0.
+    pub leaving: Option<isize>,
+    /// These were told to close, and when. They may have a question.
+    pub closing: Vec<(isize, Instant)>,
+    /// How often it still asks for the keyboard, which it has not had yet.
+    pub asks: u8,
+    /// A window that hangs on the pointer, and where it would go.
+    pub carried: Option<(isize, Option<Over>)>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Desk(usize),
+    /// The sign that makes another one.
+    New,
+}
+impl Spaces {
+    /// The windows of one desktop. Those that are on all of them count to the one that is shown.
+    pub fn on<'a>(&'a self, st: &'a State, n: usize) -> impl Iterator<Item = &'a Spread> {
+        let desk = st.desks.all.get(n).map(|d| d.id.as_str());
+        self.windows.iter().filter(move |w| match &w.desk {
+            Home::On(d) => Some(d.as_str()) == desk,
+            Home::Everywhere => n == st.desks.shown,
+            Home::Unknown => false,
+        })
+    }
+}
+/// A window as the overview needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spread {
+    pub hwnd: isize,
+    pub title: String,
+    /// The id of its app.
+    pub app: String,
+    pub minimized: bool,
+    pub desk: Home,
+    /// On its screen, in units of the interface.
+    pub place: smooth_core::Rect,
+}
 
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +98,8 @@ pub enum What {
     /// A new version, and what is new in it.
     Update,
     Switcher,
+    /// All virtual desktops and their windows.
+    Overview,
     Quick(Quick),
     Widget(Island),
     Weather,
@@ -285,6 +339,8 @@ pub enum Act {
     Desktop(usize),
     NewDesktop,
     CloseDesktop,
+    /// Close that one, in the overview. Its windows stay open on another one.
+    CloseDesk(usize),
     TaskView,
     EmptyRecycleBin,
     /// Say nothing more about that app, or only not when it flashes; or do it again.
@@ -736,8 +792,12 @@ pub struct State {
     pub update: Update,
     /// A small picture of the desktop of each screen.
     pub desktops: std::collections::HashMap<isize, Rc<Bitmap>>,
+    /// The same with only its colours left, for glass and for what lies behind the overview.
+    pub blurred: std::collections::HashMap<isize, Rc<Bitmap>>,
     /// The virtual desktops, known while the bar has something to do with them.
     pub desks: os::desks::Desks,
+    /// What the overview of them shows, while it is open.
+    pub overview: Option<Spaces>,
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
@@ -936,7 +996,9 @@ impl State {
             github: vec![],
             update: Update::default(),
             desktops: Default::default(),
+            blurred: Default::default(),
             desks: Default::default(),
+            overview: None,
             wallpapers: vec![],
             recent: vec![],
             timer: None,

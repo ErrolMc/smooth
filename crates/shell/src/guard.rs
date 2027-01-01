@@ -43,8 +43,9 @@ fn again(code: u32, lived: Duration, before: u32) -> Option<u32> {
     (crashed && lived > Duration::from_secs(60) && row < 3).then_some(row)
 }
 
-/// Everything we have changed about Explorer.
+/// Everything we have changed about Windows.
 pub fn give_back() {
+    smooth_platform::calm::restore();
     smooth_platform::indicator::restore();
     let rooms = taskbar::hidden().then(taskbar::Rooms::now);
     taskbar::restore();

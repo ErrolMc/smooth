@@ -1048,6 +1048,8 @@ pub struct Spaces {
     pub apart: Apart,
     /// Desktops can be put in another order, with Ctrl+Win+Shift and an arrow or by their dots on the bar.
     pub reorder: bool,
+    /// Our own overview of them, with Ctrl+Win+Up.
+    pub overview: bool,
     /// Programs that never get one, by the end of their path: `vlc.exe`.
     pub except: Vec<String>,
 }

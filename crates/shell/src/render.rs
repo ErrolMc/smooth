@@ -16,6 +16,7 @@ use smooth_core::feeds::{Day, Hour, Sky, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::Event;
 use smooth_core::layout::Seat;
+use smooth_core::overview::Home;
 use smooth_core::release::{Note, Release, Version};
 use smooth_core::removal::{Entry, Remove};
 use smooth_core::stash::{Picture, Sort, StashKind};
@@ -124,6 +125,37 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
+/// Made-up windows on made-up desktops.
+fn overview(st: &mut State, name: &str) {
+    let desks = [("a", ""), ("b", ""), ("c", "Paint"), ("d", "Microsoft Edge")];
+    st.desks.all = desks.iter().map(|d| os::desks::Desk { id: d.0.into(), name: d.1.into() }).collect();
+    st.desks.shown = 0;
+    let win = |hwnd: isize, desk: &str, app: usize, title: &str, place: Rect| Spread { hwnd, title: title.into(), app: st.apps[app].id.clone(), minimized: false, desk: Home::On(desk.into()), place };
+    let mut windows = vec![
+        win(1, "a", 6, "Ideas for the garden", rect(120.0, 90.0, 760.0, 520.0)),
+        win(2, "a", 4, "cargo build", rect(700.0, 380.0, 640.0, 420.0)),
+        win(3, "a", 2, "Calculator", rect(1010.0, 120.0, 320.0, 460.0)),
+        win(4, "b", 0, "Pictures", rect(300.0, 160.0, 900.0, 600.0)),
+        win(5, "c", 3, "harbour.png", rect(0.0, 0.0, 1440.0, 900.0)),
+        win(6, "d", 5, "Northern Lights", rect(0.0, 0.0, 1440.0, 900.0)),
+    ];
+    if name.ends_with("many") {
+        windows
+            .extend((7..24).map(|i| win(i, "a", i as usize % 7, "A window among many others", rect(i as f32 * 30.0, i as f32 * 14.0, 600.0 + (i * 137 % 500) as f32, 400.0 + (i * 71 % 300) as f32))));
+    }
+    if name.ends_with("empty") {
+        windows.retain(|w| w.desk != Home::On("a".into()));
+    }
+    let mut look = smooth_core::overview::Overview::new(desks.map(|d| d.0.to_string()).to_vec(), 0);
+    if name == "overview" {
+        look.chosen = Some(2);
+    }
+    let apps = [("c", 3), ("d", 5)].map(|(d, a)| (d.to_string(), st.apps[a].id.clone())).to_vec();
+    if let Some(b) = st.desktops.get(&1) {
+        st.blurred.insert(1, b.clone());
+    }
+    st.overview = Some(Spaces { look, windows, apps, known: true, ..Default::default() });
+}
 /// Words made up for the picture.
 fn sing(st: &mut State) {
     let words = ["Lamps along the harbour", "Swaying in the rain", "", "Somebody is humming", "Waiting for a train", "All the windows glowing", "Someone waves goodbye"];
@@ -333,6 +365,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "switcher" => {
             st.pointed = st.switch.get(st.selected).copied();
             What::Switcher
+        }
+        "overview" | "overview-empty" | "overview-many" | "overview-drag" => {
+            overview(st, name);
+            if let Some(o) = st.overview.as_mut().filter(|_| name.ends_with("drag")) {
+                o.carried = Some((3, Some(Over::Desk(1))));
+            }
+            What::Overview
         }
         "windows" => What::Windows("Notes".into()),
         "media-preview" | "media-paused" => {
@@ -794,6 +833,9 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f32) -> Out {
     let mut out = Out::default();
     p.inner(r, |p| {
+        if *w == What::Overview {
+            views::overview::behind(p, st, ctx.monitor);
+        }
         let mut ui = Ui::new(p, st, ctx);
         views::draw(&mut ui, w);
         out = ui.done();
@@ -820,6 +862,17 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
         }
         if let Some(r) = out.caret {
             p.fill(r, 0.8, st.pal.accent);
+        }
+        for s in &out.stage {
+            let hue = (s.hwnd as f32 * 47.0) % 360.0;
+            // The one on the pointer, over the desktop it would go to.
+            let held = st.overview.as_ref().and_then(|o| o.carried).filter(|c| c.0 == s.hwnd && !matches!(s.from, Some(crate::ui::Origin::Above(_))));
+            let r = held.map_or(s.r, |_| {
+                let row = smooth_core::overview::row(st.desks.all.len(), (ctx.w, ctx.h));
+                let (x, y) = row.desks.get(1).copied().unwrap_or_default().center_point();
+                smooth_core::overview::carried(s.r, (0.5, 0.5), (x + 30.0, y + 10.0), row.plate.bottom(), 0.14)
+            });
+            p.fill_gradient(r, s.radius, &[(0.0, Color::from_hsl(hue, 0.3, 0.32)), (1.0, Color::from_hsl(hue, 0.3, 0.14))], false);
         }
         for (_, r) in &out.thumbs {
             p.fill_gradient(*r, 9.0, &[(0.0, rgb(0x2b3350)), (1.0, rgb(0x10131f))], false);

@@ -264,6 +264,7 @@ goes, and a screenshot that nobody took flies back into the pill.
 1. `hide` writes the current state of the taskbar to `taskbar.txt`, then sets it to hide itself and makes its windows entirely see-through, which
    lets the mouse through as well. While the file exists there is something to put back. To Windows they stay windows that are shown: without
    one, programs that change the keyboard layout stop working. A property on each window says what was done and what it was like before.
+   Windows draws a see-through taskbar as if it were solid while it slides from one virtual desktop to the next, so nothing of it is left to draw.
 2. The guard process waits for the main one to end, for whatever reason, and puts it back. It is started by an intermediate process that ends at once,
    so it does not belong to the process tree of the main one and “End process tree” does not reach it.
    If Explorer is down at that moment, the guard keeps trying for ten minutes. After a crash it starts Smooth again, but not when it

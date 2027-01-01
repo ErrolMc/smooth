@@ -536,6 +536,13 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         Ok((id(show), id(input)))
     }
 }
+/// While Windows goes from one desktop to the next it shows neither a window that has this mark nor what is in it. Without it
+/// the window slides along with the others.
+pub fn excluded(h: isize, on: bool) {
+    use windows::Win32::Graphics::Dwm::*;
+    let on = BOOL::from(on);
+    let _ = unsafe { DwmSetWindowAttribute(hwnd(h), DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4) };
+}
 fn takes_front(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 }
 }

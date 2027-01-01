@@ -60,6 +60,10 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
 pub(crate) fn called(id: &str) -> String {
     util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into()
 }
+/// Has Windows written down that there is such a desktop?
+pub(crate) fn written(id: &str) -> bool {
+    read().all.iter().any(|d| d.id.eq_ignore_ascii_case(id))
+}
 fn read() -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
     sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), called)
