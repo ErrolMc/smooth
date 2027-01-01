@@ -74,6 +74,15 @@ pub enum Grab {
         grip: (f32, f32),
         small: f32,
     },
+    /// A desktop taken out of its row in the overview: its place there, how far from its middle it is held, and the small pictures
+    /// on it with their places.
+    Sort {
+        desk: String,
+        from: usize,
+        middle: f32,
+        grip: f32,
+        small: Vec<(isize, Rect)>,
+    },
     /// Pressed beside the switcher, which is gone. Whoever lies there is not to get the release alone.
     Beside,
     /// The settings, taken where there is nothing to click: where the pointer was, and how far from the middle they were.
@@ -285,14 +294,20 @@ impl App {
                         self.shown.cargo = Some(Cargo { win, at: self.last, grip: (px - r.x, py - r.y), home, to: None });
                         self.haul();
                     }
-                    (Slot::Sheet, None) if far > WINDOW_DRAG && self.panel() == Some(&What::Overview) => {
+                    (Slot::Sheet, None) if far > APP_DRAG && self.panel() == Some(&What::Overview) => {
                         let (place, from) = (*place, (*px, *py));
-                        let Some(Act::Window(w)) = self.screens[n].spot(Slot::Sheet, place).map(|(s, _)| s.act.clone()) else { return };
-                        let Some(grab) = self.take_window(n, w, from) else { return };
+                        let grab = match self.screens[n].spot(Slot::Sheet, place).map(|(s, _)| s.act.clone()) {
+                            Some(Act::Window(w)) if far > WINDOW_DRAG => self.take_window(n, w, from),
+                            Some(Act::Desktop(d)) => self.take_desk(n, d, from.0),
+                            _ => None,
+                        };
+                        let Some(grab) = grab else { return };
+                        self.hide_tip();
                         self.feel(n, Slot::Sheet, place, None);
                         self.point(n, None);
                         self.grab = grab;
                         self.carry(n, x, y);
+                        self.sort(n, x);
                     }
                     _ => {}
                 }
@@ -319,6 +334,7 @@ impl App {
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
             Grab::Carry { .. } => self.carry(n, x, y),
+            Grab::Sort { .. } => self.sort(n, x),
             Grab::Window | Grab::Beside => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
@@ -671,7 +687,7 @@ impl App {
     fn press(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         self.dropping = false;
-        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Tray | Grab::Start { .. }) {
+        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Sort { .. } | Grab::Tray | Grab::Start { .. }) {
             // Any other button means "never mind".
             win::capture(None);
             return self.let_go();
@@ -830,7 +846,7 @@ impl App {
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
         // A fast drag can arrive as a press and a release without an intervening move.
-        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
+        if matches!(self.grab, Grab::Window | Grab::Carry { .. } | Grab::Sort { .. } | Grab::Tray | Grab::Start { .. } | Grab::Press { pin: Some(_), button: Button::Left, .. }) {
             self.moved(h, sx, sy);
         }
         let (x, y) = self.screens[n].desktop_point(sx, sy);
@@ -910,6 +926,7 @@ impl App {
             }
             Grab::Window => self.drop_window(),
             Grab::Carry { .. } => self.drop_carried(button == Button::Left),
+            Grab::Sort { desk, from, .. } => self.drop_sorted(desk, from, button == Button::Left),
             Grab::Tray => self.drop_tray(false),
             _ => {}
         }
@@ -956,6 +973,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Carry { .. } => self.drop_carried(false),
+            Grab::Sort { desk, from, .. } => self.drop_sorted(desk, from, false),
             Grab::Tray => self.drop_tray(true),
             Grab::Text(..) | Grab::Sheet(..) | Grab::Scroll(..) | Grab::Rim(..) | Grab::Beside => {}
         }
@@ -1509,7 +1527,7 @@ impl App {
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
         self.key_used = false;
-        if matches!(self.grab, Grab::Start { .. } | Grab::Carry { .. }) {
+        if matches!(self.grab, Grab::Start { .. } | Grab::Carry { .. } | Grab::Sort { .. }) {
             self.key_used = true;
             if k == VK_ESCAPE {
                 win::capture(None);

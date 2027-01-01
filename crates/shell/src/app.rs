@@ -2844,7 +2844,7 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
-        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. }) {
+        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. } | crate::input::Grab::Sort { .. }) {
             win::capture(None);
             self.let_go();
         }
@@ -3025,7 +3025,7 @@ impl App {
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
         self.end_peek();
-        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. }) {
+        if matches!(self.grab, crate::input::Grab::Start { .. } | crate::input::Grab::Carry { .. } | crate::input::Grab::Sort { .. }) {
             win::capture(None);
             self.let_go();
         }

@@ -72,8 +72,8 @@ pub struct Thumbs {
     shown: Vec<Pic>,
     /// The last list applied on the current tree, including windows DWM refused to register.
     wanted: Vec<Shot>,
-    /// The one that hangs on the pointer: no list moves it.
-    carried: Option<isize>,
+    /// Those that hang on the pointer, and their windows: no list moves them.
+    carried: Vec<(isize, isize)>,
     /// Pictures that are off, to be let go of once that is committed: each may wait for a frame.
     gone: Vec<isize>,
 }
@@ -126,7 +126,7 @@ fn settled(tree_valid: bool, wanted: &[Shot], list: &[Shot]) -> bool {
 
 impl Thumbs {
     pub fn new(win: isize) -> Thumbs {
-        Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![], carried: None, gone: vec![] }
+        Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![], carried: vec![], gone: vec![] }
     }
     /// Whether the composition device, if created, is still valid.
     pub fn healthy(&self) -> bool {
@@ -199,7 +199,7 @@ impl Thumbs {
                 Some(i) => {
                     let mut p = old.remove(i);
                     p.from = shot.from;
-                    if self.carried == Some(p.id) {
+                    if self.carried.iter().any(|c| c.0 == p.id) {
                         p.seat(shot.at);
                         self.shown.push(p);
                         continue;
@@ -214,42 +214,52 @@ impl Thumbs {
             self.drop_pic(p);
         }
     }
-    /// Put the picture of this window that has its place at `near` somewhere else, in another size, above all others. Nothing is
-    /// drawn for that, so it can follow the pointer.
-    pub fn carry(&mut self, source: isize, near: Rect, to: Rect) {
-        let close = |p: &Pic| p.source == source && (p.at.x - near.x).abs() < 1.5 && (p.at.y - near.y).abs() < 1.5;
-        let held = self.carried;
-        let Some(p) = self.shown.iter_mut().find(|p| held.map_or_else(|| close(p), |id| p.id == id)) else { return };
-        match &self.tree {
-            Some(t) if p.page.is_some() => {
-                if let Some(v) = p.page.as_ref().filter(|_| held.is_none()) {
-                    let _ = unsafe { t.host.RemoveVisual(v).and_then(|_| t.host.AddVisual(v, false, None)) };
+    /// Put the picture of each of these windows that has its place at `near` somewhere else, in any size, above all others. Nothing
+    /// is drawn for that, so they can follow the pointer.
+    pub fn carry(&mut self, all: &[(isize, Rect, Rect)]) {
+        let near = |p: &Pic, r: &Rect| (p.at.x - r.x).abs() < 1.5 && (p.at.y - r.y).abs() < 1.5;
+        for (source, at, to) in all {
+            let held = self.carried.iter().find(|c| c.1 == *source).map(|c| c.0);
+            let Some(p) = self.shown.iter_mut().find(|p| held.map_or_else(|| p.source == *source && near(p, at), |id| p.id == id)) else { continue };
+            match &self.tree {
+                Some(t) if p.page.is_some() => {
+                    if let Some(v) = p.page.as_ref().filter(|_| held.is_none()) {
+                        let _ = unsafe { t.host.RemoveVisual(v).and_then(|_| t.host.AddVisual(v, false, None)) };
+                    }
+                    p.fly(t, *to, None, Instant::now());
                 }
-                p.fly(t, to, None, Instant::now());
-                let _ = unsafe { t.dev.Commit() };
+                _ => p.fit(*to),
             }
-            _ => p.fit(to),
+            if held.is_none() {
+                self.carried.push((p.id, *source));
+            }
         }
-        self.carried = Some(p.id);
+        self.commit();
     }
-    /// Back to its place with the one that was carried.
+    /// Back to their places with those that were carried.
     pub fn put_back(&mut self, on: Option<Spring>) {
-        let Some(id) = self.carried.take() else { return };
-        let Some(p) = self.shown.iter_mut().find(|p| p.id == id) else { return };
-        match &self.tree {
-            Some(t) if p.page.is_some() => {
-                p.fly(t, p.fills, on, Instant::now());
-                let _ = unsafe { t.dev.Commit() };
+        for (id, _) in std::mem::take(&mut self.carried) {
+            let Some(p) = self.shown.iter_mut().find(|p| p.id == id) else { continue };
+            match &self.tree {
+                Some(t) if p.page.is_some() => p.fly(t, p.fills, on, Instant::now()),
+                _ => p.put(),
             }
-            _ => p.put(),
+        }
+        self.commit();
+    }
+    /// They are gone with the next list, wherever they are now, and come anew where that one wants them.
+    pub fn let_fall(&mut self) {
+        for (id, _) in std::mem::take(&mut self.carried) {
+            let Some(i) = self.shown.iter().position(|p| p.id == id) else { continue };
+            let p = self.shown.remove(i);
+            self.drop_pic(p);
+            self.wanted.clear();
         }
     }
-    /// It is gone with the next list, wherever it is now, and comes anew where that one wants it.
-    pub fn let_fall(&mut self) {
-        let Some(i) = self.carried.take().and_then(|id| self.shown.iter().position(|p| p.id == id)) else { return };
-        let p = self.shown.remove(i);
-        self.drop_pic(p);
-        self.wanted.clear();
+    fn commit(&self) {
+        if let Some(t) = &self.tree {
+            let _ = unsafe { t.dev.Commit() };
+        }
     }
     /// Let them go back to where they came from, and those that came from nowhere fade. Whoever asks for that clears them
     /// afterwards.
@@ -290,7 +300,7 @@ impl Thumbs {
         self.let_go();
     }
     fn drop_pic(&mut self, p: Pic) {
-        self.carried = self.carried.filter(|id| *id != p.id);
+        self.carried.retain(|c| c.0 != p.id);
         self.gone.extend([Some(p.id), p.asked].into_iter().flatten());
         if let (Some(v), Some(t)) = (p.page, &self.tree) {
             let _ = unsafe { t.host.RemoveVisual(&v) };

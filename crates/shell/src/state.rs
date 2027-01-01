@@ -48,6 +48,8 @@ pub struct Spaces {
     pub asks: u8,
     /// A window that hangs on the pointer, and where it would go.
     pub carried: Option<(isize, Option<Over>)>,
+    /// The desktop that hangs on the pointer, on its way to another place.
+    pub sorted: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {

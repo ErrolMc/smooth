@@ -5,10 +5,11 @@ use crate::app::{App, Tick};
 use crate::input::Grab;
 use crate::overlay::Slot;
 use crate::state::*;
-use crate::views::topic;
+use crate::views::{overview::tile_of, topic};
 use crate::win;
+use smooth_core::config::Edge;
 use smooth_core::i18n::tr;
-use smooth_core::overview::{carried, home, order, row, same_desk, Home, Overview};
+use smooth_core::overview::{carried, home, nearest, order, row, same_desk, Home, Overview};
 use smooth_core::rect;
 use smooth_platform::spaces::Cmd;
 use smooth_platform::{calm, spaces, util, wins};
@@ -117,8 +118,9 @@ impl App {
     }
     /// What hangs on the pointer may be gone, or its desktop is not the one that is looked at any more.
     fn keep_hold(&mut self) {
-        let Some((window, _)) = self.st.overview.as_ref().and_then(|o| o.carried) else { return };
-        if !self.in_view().contains(&window) {
+        let Some(o) = &self.st.overview else { return };
+        let gone = o.sorted.as_ref().is_some_and(|id| !self.st.desks.all.iter().any(|d| d.id == *id));
+        if gone || o.carried.is_some_and(|(window, _)| !self.in_view().contains(&window)) {
             win::capture(None);
             self.let_go();
         }
@@ -144,7 +146,7 @@ impl App {
         let desks = self.desks().0;
         let Some(s) = self.screens.get_mut(n) else { return };
         let top = row(desks.len(), (s.ctx.w, s.ctx.h)).plate.bottom();
-        s.carry_picture(window, from, carried(from, grip, (x, y), top, small));
+        s.carry_pictures(&[(window, from, carried(from, grip, (x, y), top, small))]);
         let on = s.hit(&self.st, x, y).and_then(|(slot, p)| s.spot(slot, p?).filter(|_| slot == Slot::Sheet)).map(|(s, _)| s.act.clone());
         let Some(o) = &mut self.st.overview else { return };
         let its = o.windows.iter().find(|w| w.hwnd == window).map(|w| w.desk.clone());
@@ -187,6 +189,67 @@ impl App {
             }
         }
         self.at_spaces(Cmd::Bring { window, pid: wins::pid(util::hwnd(window)), to });
+    }
+    /// The middles of the desktops in the row, in their order, which can be from right to left.
+    fn middles(&self, n: usize) -> Vec<f32> {
+        let Some(s) = self.screens.get(n) else { return vec![] };
+        let all = row(self.st.desks.all.len(), (s.ctx.w, s.ctx.h)).desks;
+        all.iter().map(|r| if self.st.rtl { r.mirror(s.ctx.w).cx() } else { r.cx() }).collect()
+    }
+    /// Take a desktop out of the row, at `x`. Nothing if they have to stay as they are.
+    pub fn take_desk(&mut self, n: usize, at: usize, x: f32) -> Option<Grab> {
+        let middle = *self.middles(n).get(at)?;
+        let desk = self.st.desks.all.get(at).filter(|_| self.reorders() && self.st.desks.all.len() > 1)?.id.clone();
+        let s = self.screens.get(n)?;
+        let place = *row(self.st.desks.all.len(), (s.ctx.w, s.ctx.h)).desks.get(at)?;
+        let small = s.small_ones(rect(middle - place.w / 2.0, place.y, place.w, place.h));
+        let o = self.st.overview.as_mut().filter(|o| o.leaving.is_none())?;
+        o.sorted = Some(desk.clone());
+        self.dirty |= topic::VIEW;
+        Some(Grab::Sort { desk, from: at, middle, grip: x - middle, small })
+    }
+    /// It follows the pointer along the row, and the others make room. Windows hears of it once, at the end.
+    pub fn sort(&mut self, n: usize, x: f32) {
+        let Grab::Sort { desk, middle, grip, small, .. } = &self.grab else { return };
+        let all = self.middles(n);
+        let (Some(first), Some(last)) = (all.first(), all.last()) else { return };
+        let at = (x - grip).clamp(first.min(*last), first.max(*last));
+        let to = nearest(&all, at);
+        let pictures: Vec<_> = small.iter().map(|(h, r)| (*h, *r, r.offset(at - middle, 0.0))).collect();
+        let (key, desk) = (tile_of(desk), desk.clone());
+        let Some(s) = self.screens.get_mut(n) else { return };
+        s.carry_pictures(&pictures);
+        let k = s.scale;
+        let _ = s.with(&self.st, self.motion, Slot::Sheet, |_, s| s.page.carry(Edge::Bottom, &key, at - s.rect.x, k));
+        if self.st.desks.put(&desk, to) {
+            self.sorted();
+        }
+    }
+    /// It is let go of, or back where it came from.
+    pub fn drop_sorted(&mut self, desk: String, from: usize, goes: bool) {
+        if !goes {
+            self.st.desks.put(&desk, from.min(self.st.desks.all.len().saturating_sub(1)));
+        }
+        if let Some(o) = &mut self.st.overview {
+            o.sorted = None;
+        }
+        let motion = self.motion;
+        for s in &mut self.screens {
+            s.uncarry(motion, true);
+            let _ = s.with(&self.st, motion, Slot::Sheet, |_, s| s.page.held = None);
+        }
+        self.sorted();
+        if let Some(at) = self.st.desks.all.iter().position(|d| d.id == desk).filter(|at| goes && *at != from) {
+            self.at_spaces(Cmd::Place(desk, at));
+        }
+    }
+    /// The desktops stand in another order. What is looked at stays what it is.
+    fn sorted(&mut self) {
+        let (desks, shown) = self.desks();
+        if let Some(o) = &mut self.st.overview {
+            o.look.told(desks, shown);
+        }
+        self.dirty |= topic::VIEW | topic::APPS;
     }
     /// It is there, or Windows did not want that.
     pub fn moved_over(&mut self, window: isize, pid: u32, done: bool) {

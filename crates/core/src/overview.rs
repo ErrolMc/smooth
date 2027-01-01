@@ -144,6 +144,11 @@ pub fn label(window: Rect, wide: f32) -> Rect {
     let w = wide.min(window.w + APART - 10.0).max(LABEL);
     rect(window.cx() - w / 2.0, window.bottom() + LABEL_GAP, w, LABEL)
 }
+/// The place in the row for a desktop that is held with its middle at `x`: the nearest one, so the ends can be reached too.
+pub fn nearest(middles: &[f32], x: f32) -> usize {
+    let far = |i: &usize| (middles[*i] - x).abs();
+    (0..middles.len()).min_by(|a, b| far(a).total_cmp(&far(b))).unwrap_or(0)
+}
 /// Where the picture of a window is that hangs on the pointer. It gets smaller on its way up to the row, which ends at `top`, or
 /// it would hide all of the desktops. `grip`: which part of it is held, from 0 to 1. `small`: how large it is up there, as a part
 /// of what it was.
@@ -563,5 +568,13 @@ mod tests {
         assert_eq!((at(0.0, 200.0).w.round(), at(0.0, 50.0).w.round()), (120.0, 120.0));
         assert_eq!(carried(r, grip, (0.0, 0.0), 200.0, 3.0).w, 600.0, "never larger than it was");
         assert!(carried(r, grip, (0.0, 0.0), 900.0, 0.5).w.is_finite());
+    }
+
+    #[test]
+    fn a_desktop_goes_to_the_nearest_place() {
+        let m = [100.0, 300.0, 500.0];
+        assert_eq!([-50.0, 100.0, 190.0, 210.0, 390.0, 410.0, 500.0, 900.0].map(|x| nearest(&m, x)), [0, 0, 0, 1, 1, 2, 2, 2]);
+        assert_eq!([500.0, 90.0].map(|x| nearest(&[500.0, 300.0, 100.0], x)), [0, 2], "from right to left as well");
+        assert_eq!(nearest(&[], 5.0), 0);
     }
 }

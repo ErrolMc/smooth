@@ -205,6 +205,8 @@ pub enum Drawn {
     Dot(Color),
     /// The name of a window in the overview.
     Label(crate::views::overview::Label),
+    /// A desktop in its row.
+    Tile(crate::views::overview::Tile),
     /// The mark of Start.
     Mark,
     /// The same as four plain squares.
@@ -223,6 +225,7 @@ impl PartialEq for Drawn {
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Label(a), Drawn::Label(b)) => a == b,
+            (Drawn::Tile(a), Drawn::Tile(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) | (Drawn::Squares, Drawn::Squares) => true,
             _ => false,
         }
@@ -629,6 +632,7 @@ pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
         Drawn::Label(l) => crate::views::overview::draw_label(p, c, l, r),
+        Drawn::Tile(t) => crate::views::overview::draw_tile(p, c, t, r),
         // Four drops around a point, or four squares; the same in every language.
         Drawn::Mark | Drawn::Squares => {
             for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {

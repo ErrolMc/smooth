@@ -786,8 +786,8 @@ impl Page {
                         // Twice the pixels where the picture may grow.
                         let more = if s.magnify { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
-                            // Only this one is something to read.
-                            p.mirror(cx.st.rtl && matches!(s.draw, Drawn::Label(_)));
+                            // Only these are something to read.
+                            p.mirror(cx.st.rtl && matches!(s.draw, Drawn::Label(_) | Drawn::Tile(_)));
                             let a = p.area();
                             draw_sprite(p, &cx.st.pal, &s.draw, a)
                         })?;

@@ -1007,14 +1007,20 @@ impl Overlay {
         let large = |p: &&crate::ui::Staged| p.hwnd == window && !matches!(p.from, Some(Origin::Above(_)));
         Some(s.page.out.stage.iter().find(large)?.r.offset(s.rect.x, s.rect.y))
     }
-    /// The picture that has its place at `near` hangs on the pointer.
-    pub fn carry_picture(&mut self, window: isize, near: Rect, to: Rect) {
-        self.thumbs.carry(window, px(near, self.scale), px(to, self.scale));
+    /// The pictures of these windows hang on the pointer: where they have their places, and where they are instead.
+    pub fn carry_pictures(&mut self, all: &[(isize, Rect, Rect)]) {
+        self.thumbs.carry(&all.iter().map(|(h, near, to)| (*h, px(*near, self.scale), px(*to, self.scale))).collect::<Vec<_>>());
     }
-    /// It is let go of: back to its place, or it has another one now.
+    /// The small pictures on a desktop in the row of the overview, which is there.
+    pub fn small_ones(&self, desk: Rect) -> Vec<(isize, Rect)> {
+        let Some(s) = self.sheet.as_ref().filter(|s| s.what == What::Overview) else { return vec![] };
+        let on = |p: &&crate::ui::Staged| matches!(p.from, Some(Origin::Above(_))) && desk.contains(p.r.cx(), p.r.cy());
+        s.page.out.stage.iter().filter(on).map(|p| (p.hwnd, p.r.offset(s.rect.x, s.rect.y))).collect()
+    }
+    /// They are let go of: back to their places, or they have others now.
     pub fn uncarry(&mut self, motion: Motion, stays: bool) {
         if stays {
-            self.thumbs.put_back(motion.follow());
+            self.thumbs.put_back(motion.page());
         } else {
             self.thumbs.let_fall();
         }

@@ -30,6 +30,20 @@ pub struct Label {
     pub lit: bool,
 }
 
+/// A desktop in the row, without its windows. All places count from its corner.
+#[derive(Clone, PartialEq)]
+pub struct Tile {
+    /// The wallpaper, if it is known.
+    pub back: Option<Box<Drawn>>,
+    pub picture: Rect,
+    /// It is the one that is looked at.
+    pub on: bool,
+    pub name: (String, Rect),
+    pub app: Option<(Box<Drawn>, Rect)>,
+    /// Where the button is that closes it.
+    pub shut: Option<Rect>,
+}
+
 /// A desktop that belongs to an app is called like that, without a number.
 fn name(st: &State, n: usize) -> String {
     match st.desks.all.get(n) {
@@ -62,6 +76,21 @@ pub fn behind(p: &Painter, st: &State, monitor: isize) {
     }
 }
 
+fn icon(st: &State, app: &str) -> Drawn {
+    st.app_icon(app).map_or_else(|| Drawn::Letter(st.app_name(app)), |b| Drawn::Icon(b, 1.0))
+}
+fn weight(on: bool) -> u16 {
+    if on {
+        600
+    } else {
+        400
+    }
+}
+/// A desktop keeps its picture, whichever place it has.
+pub fn tile_of(desk: &str) -> String {
+    format!("tile{desk}")
+}
+
 pub fn draw(ui: &mut Ui) {
     let (st, c, ctx) = (ui.st, ui.c, ui.ctx);
     let Some(o) = &st.overview else { return };
@@ -83,15 +112,6 @@ pub fn draw(ui: &mut Ui) {
         if over == Some(Over::Desk(n)) {
             lit(ui, *button);
         }
-        match st.desktops.get(&ctx.monitor) {
-            Some(b) => ui.p.image(b, pic, 12.0, 1.0),
-            None => ui.p.fill(pic, 12.0, c.track),
-        }
-        if on {
-            ui.p.stroke(pic.inset(-1.5, -1.5), 13.5, 3.0, c.accent);
-        } else {
-            ui.p.stroke(pic.inset(-0.5, -0.5), 12.5, 1.0, c.edge.unwrap_or(c.text.alpha(0.14)));
-        }
         // The one in front comes last, on top of the others.
         let small: Vec<_> = o.on(st, n).filter(|w| !w.minimized).filter_map(|w| Some((w, on_picture(w.place, (ctx.w, ctx.h), pic)?))).collect();
         for (w, r) in small.into_iter().rev() {
@@ -103,23 +123,25 @@ pub fn draw(ui: &mut Ui) {
         let title = name(st, n);
         let q = row.name(*button);
         let app = o.apps.iter().find(|a| st.desks.all.get(n).is_some_and(|d| same_desk(&d.id, &a.0)));
-        let (weight, ink) = if on { (600, c.text) } else { (400, c.text.alpha(0.76)) };
         let sign = if app.is_some() && q.w > 60.0 { 21.0 } else { 0.0 };
         // The last one cannot be closed.
         let shut = (count > 1 && q.w >= ROOMY).then(|| rect(q.right() - SHUT + 4.0, q.cy() - SHUT / 2.0, SHUT, SHUT));
         let end = shut.map_or(q.right(), |r| r.x - 2.0);
-        let wide = (ui.p.measure(&title, 14.0, weight).ceil() + 1.0).min(end - q.x - sign);
+        let wide = (ui.p.measure(&title, 14.0, weight(on)).ceil() + 1.0).min(end - q.x - sign);
         let mut line = q.center(wide + sign, q.h);
         line.x = line.x.min(end - line.w);
-        if let Some((_, id)) = app.filter(|_| sign > 0.0) {
-            ui.picture(&IconRef::App(id.clone()), line.cut_left(sign).center(14.0, 14.0).offset(-3.5, 0.0));
+        let (x, y) = (-button.x, -button.y);
+        let app = app.filter(|_| sign > 0.0).map(|(_, id)| (Box::new(icon(st, id)), line.cut_left(sign).center(14.0, 14.0).offset(x - 3.5, y)));
+        let back = st.desktops.get(&ctx.monitor).map(|b| Box::new(Drawn::Icon(b.clone(), 1.0)));
+        let tile = Tile { back, picture: pic.offset(x, y), on, name: (title.clone(), line.offset(x, y)), app, shut: shut.map(|r| r.offset(x, y)) };
+        // It can be carried to another place, and the others glide out of its way.
+        if let Some(d) = st.desks.all.get(n) {
+            ui.out.sprites.push(Sprite { key: tile_of(&d.id), r: *button, draw: Drawn::Tile(tile), badge: None, magnify: false });
         }
-        ui.text(&title, line, 14.0, weight, ink);
         let s = ui.spot(*button, &title, 20.0, Act::Desktop(n));
         s.role = Role::Radio(on);
         s.tip = (wide + sign >= end - q.x).then(|| title.clone());
         if let Some(r) = shut {
-            ui.p.icon(g::CLOSE, r, 11.0, c.text.alpha(if on { 0.76 } else { 0.5 }));
             closers.push((r, title, n));
         }
     }
@@ -135,6 +157,10 @@ pub fn draw(ui: &mut Ui) {
     ui.spot(row.add, "New desktop", 20.0, Act::NewDesktop);
 
     for n in 0..count {
+        // While they change places, those beside would cross the one that is looked at.
+        if o.sorted.is_some() && n != viewed {
+            continue;
+        }
         let away = (n as f32 - viewed as f32) * (ctx.w + BETWEEN);
         let there = spread(st, n, ctx, &row);
         if n == viewed && there.is_empty() && (o.known || o.look.at_home()) {
@@ -154,8 +180,7 @@ pub fn draw(ui: &mut Ui) {
             }
             let wide = ui.p.measure(&w.title, 15.0, 400).ceil() + 2.0 + ICON + 8.0 + 14.0 + END;
             let pill = label(r, wide);
-            let icon = st.app_icon(&w.app).map_or_else(|| Drawn::Letter(st.app_name(&w.app)), |b| Drawn::Icon(b, 1.0));
-            let label = Label { app: Box::new(icon), title: w.title.clone(), lit: st.pointed == Some(w.hwnd) };
+            let label = Label { app: Box::new(icon(st, &w.app)), title: w.title.clone(), lit: st.pointed == Some(w.hwnd) };
             ui.out.sprites.push(Sprite { key: format!("name{}", w.hwnd), r: pill.offset(away, 0.0), draw: Drawn::Label(label), badge: None, magnify: false });
             if n != viewed {
                 continue;
@@ -174,6 +199,27 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     ui.out.roams = true;
+}
+
+pub fn draw_tile(p: &Painter, c: &Palette, t: &Tile, r: Rect) {
+    let pic = t.picture.offset(r.x, r.y);
+    match t.back.as_deref() {
+        Some(Drawn::Icon(b, _)) => p.image(b, pic, 12.0, 1.0),
+        _ => p.fill(pic, 12.0, c.track),
+    }
+    if t.on {
+        p.stroke(pic.inset(-1.5, -1.5), 13.5, 3.0, c.accent);
+    } else {
+        p.stroke(pic.inset(-0.5, -0.5), 12.5, 1.0, c.edge.unwrap_or(c.text.alpha(0.14)));
+    }
+    if let Some((app, at)) = &t.app {
+        draw_sprite(p, c, app, at.offset(r.x, r.y));
+    }
+    let ink = if t.on { c.text } else { c.text.alpha(0.76) };
+    p.text(&t.name.0, t.name.1.offset(r.x, r.y), Ui::style(14.0, weight(t.on), ink, Align::Left));
+    if let Some(at) = t.shut {
+        p.icon(g::CLOSE, at.offset(r.x, r.y), 11.0, c.text.alpha(if t.on { 0.76 } else { 0.5 }));
+    }
 }
 
 pub fn draw_label(p: &Painter, c: &Palette, l: &Label, r: Rect) {
@@ -341,5 +387,20 @@ mod tests {
         assert!(names(&before).contains(&"name2".into()) && !names(&o).contains(&"name2".into()));
         assert!(!o.spots.iter().any(|s| matches!(s.act, Act::Window(2) | Act::CloseWindow(2))));
         assert_eq!(before.spots.len() - o.spots.len(), 2, "all else can be pointed at as before");
+    }
+
+    #[test]
+    fn a_desktop_keeps_its_picture_at_another_place() {
+        let mut st = state(0);
+        let at = |o: &Out, id: &str| o.sprites.iter().find(|s| s.key == tile_of(id)).map(|s| (s.r, s.draw.clone())).unwrap();
+        let before = out(&st);
+        st.overview.as_mut().unwrap().sorted = Some("{B}".into());
+        assert!(st.desks.put("{B}", 2));
+        let o = out(&st);
+        assert!(at(&o, "{B}").0 == at(&before, "{C}").0 && at(&o, "{C}").0 == at(&before, "{B}").0 && at(&o, "{A}").0 == at(&before, "{A}").0);
+        assert!(at(&o, "{B}").1 == at(&before, "{B}").1, "nothing is drawn anew for that");
+        assert_eq!(on_screen(&o), on_screen(&before));
+        assert!(!o.stage.iter().any(|s| s.r.x > CTX.w), "the others do not cross the screen");
+        assert!(out(&state(0)).stage.iter().any(|s| s.r.x > CTX.w));
     }
 }
