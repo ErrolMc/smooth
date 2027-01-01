@@ -12,6 +12,7 @@ pub mod calm;
 pub mod clipboard;
 pub mod copilot;
 mod counters;
+mod cover;
 pub mod desks;
 pub mod downloads;
 pub mod drives;

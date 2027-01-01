@@ -1,6 +1,7 @@
 //! What Windows lets nobody else do with its virtual desktops: make, move and remove them, and put the windows of other programs
 //! on them. Explorer does it for its own Task View through interfaces that have no documentation and change with Windows. A call
 //! through one that has changed breaks the memory of this program, so nothing here is called on a build that nobody has looked at.
+use crate::cover::Cover;
 use crate::util::hwnd;
 use crate::{util, wins, Post};
 use smooth_core::layout::move_item;
@@ -447,6 +448,7 @@ impl Keeper {
         // to another desktop at once for a window that gets the keyboard, but not for one that has it already. What is full
         // screen may leave that if the keyboard is taken from it, so that one slides.
         if wins::fullscreen(window).is_none() {
+            let _cover = Cover::behind(window);
             for _ in 0..2 {
                 wins::front(wins::desktop());
                 std::thread::sleep(NOTICED);
@@ -872,6 +874,54 @@ mod tests {
         tidy.1.clear();
         assert_eq!((Keeper::desk_of(h), k.spaces.all().unwrap()), (Some(home), (before, from)), "all as before");
         assert!(k.kept.is_empty() && !k.file.exists());
+    }
+    #[test]
+    #[ignore = "moves a window between real desktops and looks at the screen"]
+    fn a_window_does_not_blink_on_its_way() {
+        use windows::Win32::Graphics::Dwm::DwmFlush;
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let mut s = start();
+        let (before, from) = s.all().unwrap();
+        let home = before[from];
+        let (mut tidy, h) = window(home);
+        let mut k = Keeper { spaces: anyway(), kept: vec![], file: std::env::temp_dir().join("smooth-no-spaces.json") };
+        let new = k.spaces.add().unwrap();
+        tidy.1.push(new);
+        std::thread::sleep(QUIET * 2);
+        let (l, t, r, b) = wins::place(h).unwrap();
+        // Along its lower edge, where nothing changes with the keyboard.
+        let row = move || unsafe {
+            let dc = GetDC(None);
+            // Every look takes a frame, so only one.
+            let c = GetPixel(dc, (l + r) / 2, b - (b - t) / 40).0;
+            ReleaseDC(None, dc);
+            c
+        };
+        let rest = row();
+        let (mut frames, mut gone) = (0, 0);
+        for to in [new, home].into_iter().cycle().take(12) {
+            let (stop, stopped) = channel::<()>();
+
+            let eye = std::thread::spawn(move || {
+                let mut seen = (0, 0);
+                while stopped.try_recv().is_err() {
+                    let _ = unsafe { DwmFlush() };
+                    seen = (seen.0 + 1, seen.1 + usize::from(row() != rest));
+                }
+                seen
+            });
+            std::thread::sleep(QUIET);
+            k.go_along(h, to).unwrap();
+            std::thread::sleep(QUIET);
+            stop.send(()).unwrap();
+            let (n, blank) = eye.join().unwrap();
+            (frames, gone) = (frames + n, gone + blank);
+            assert_eq!((Keeper::desk_of(h), k.spaces.all().ok().map(|(all, n)| all[n])), (Some(to), Some(to)));
+        }
+        println!("{gone} of {frames} frames without it");
+        assert!(frames > 12 * 20 && gone == 0);
     }
     /// The desktop it came from is gone, and the one beside it was made for another window.
     #[test]
